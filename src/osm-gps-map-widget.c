@@ -3367,6 +3367,16 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                             OsmGpsMapPoint newpoint = {0};
                             osm_gps_map_convert_screen_to_geographic(map, (gint)ptx, pty, &newpoint);
                             osm_gps_map_track_insert_point(track, &newpoint, ctr);
+                            /*
+                             * Also emit the point-clicked signal when a
+                             * breaker has been clicked, but after the new
+                             * point has been created.
+                             */
+                            if(path_clickable) {
+                                OsmGpsMapPoint *inserted = osm_gps_map_track_get_point(track, ctr);
+                                if(inserted)
+                                    g_signal_emit_by_name(track, "point-clicked", inserted);
+                            }
                             osm_gps_map_map_redraw(map);
                             return FALSE;
                         }
@@ -3460,6 +3470,16 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                             OsmGpsMapPoint newpoint = {0};
                             osm_gps_map_convert_screen_to_geographic(map, (gint)ptx, pty, &newpoint);
                             osm_gps_map_track_insert_point(track, &newpoint, ctr);
+                            /*
+                             * Also emit the point-clicked signal when a
+                             * breaker has been clicked, but after the new
+                             * point has been created.
+                             */
+                            if(path_clickable) {
+                                OsmGpsMapPoint *inserted = osm_gps_map_track_get_point(track, ctr);
+                                if(inserted)
+                                    g_signal_emit_by_name(track, "point-clicked", inserted);
+                            }
                             osm_gps_map_map_redraw(map);
                             return FALSE;
                         }
@@ -3487,6 +3507,16 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                         OsmGpsMapPoint newpoint = {0};
                         osm_gps_map_convert_screen_to_geographic(map, (gint)ptx, pty, &newpoint);
                         osm_gps_map_track_insert_point(track, &newpoint, ctr);
+                        /*
+                         * Also emit the point-clicked signal when a
+                         * breaker has been clicked, but after the new
+                         * point has been created.
+                         */
+                        if(path_clickable) {
+                            OsmGpsMapPoint *inserted = osm_gps_map_track_get_point(track, ctr);
+                            if(inserted)
+                                g_signal_emit_by_name(track, "point-clicked", inserted);
+                        }
                         osm_gps_map_map_redraw(map);
                         return FALSE;
                     }
