@@ -233,9 +233,16 @@ struct _OsmGpsMapPrivate
     int drag_limit;
     guint drag_expose_source;
 
-    /* Properties for dragging a point with right mouse button. */
+    /* Properties for dragging and clicking a point. */
     OsmGpsMapPoint* drag_point;
     OsmGpsMapTrack* drag_track;
+
+    /*
+     * Last location where a click is received, so a click and move can be
+     * distinguished from a click.
+     */
+    int clicked_x;
+    int clicked_y;
 
     /* for customizing the redering of the gps track */
     int ui_gps_point_inner_radius;
@@ -261,6 +268,7 @@ struct _OsmGpsMapPrivate
     guint is_fullscreen : 1;
     guint is_google : 1;
     guint is_dragging_point : 1;
+    guint is_clicked_point : 1;
     guint images_dirty : 1;
     guint osmf_expiry_warned : 1;
 };
@@ -1753,7 +1761,9 @@ osm_gps_map_print_track (OsmGpsMap *map, OsmGpsMapTrack *track, cairo_t *cr)
         return;
 
     gboolean path_editable = FALSE;
+    gboolean path_clickable = FALSE;
     g_object_get(track, "editable", &path_editable, NULL);
+    g_object_get(track, "clickable", &path_clickable, NULL);
 
     cairo_set_line_width (cr, lw);
     cairo_set_source_rgba (cr, color.red, color.green, color.blue, alpha);
@@ -1814,12 +1824,13 @@ osm_gps_map_print_track (OsmGpsMap *map, OsmGpsMapTrack *track, cairo_t *cr)
 
         cairo_line_to(cr, x, y);
         cairo_stroke(cr);
-        if(path_editable)
+        if(path_editable || path_clickable)
         {
             cairo_arc (cr, x, y, DOT_RADIUS, 0.0, 2 * M_PI);
             cairo_stroke(cr);
 
-            if(pt != points)
+            /* This draws the breaker point, do this only when the track is editable. */
+            if(pt != points && path_editable)
             {
                 gint64 mid_x;
                 if (fabs((double)tp->rlon - (double)last_lon) > (double)(float)M_PI) {
@@ -3276,12 +3287,16 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
         center_x = (gint64)allocation.width / 2 + EXTRA_BORDER;
 
         GSList* tracks = priv->tracks;
+        priv->clicked_x = event->x;
+        priv->clicked_y = event->y;
         while(tracks)
         {
             OsmGpsMapTrack* track = tracks->data;
             gboolean path_editable = FALSE;
+            gboolean path_clickable = FALSE;
             g_object_get(track, "editable", &path_editable, NULL);
-            if(path_editable)
+            g_object_get(track, "clickable", &path_clickable, NULL);
+            if(path_editable || path_clickable)
             {
                 GSList* points = osm_gps_map_track_get_points(track);
                 int ctr = 0;
@@ -3306,9 +3321,26 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                         priv->is_button_down = TRUE;
                         priv->drag_point = point;
                         priv->drag_track = track;
-                        priv->is_dragging_point = TRUE;
+                        /*
+                         * If the track is clickable mark this point as clicked
+                         * and track if the mouse is not moved (too far). When
+                         * this track is only editable mark this point as
+                         * dragging right away.
+                         */
+                        if(path_clickable) priv->is_clicked_point = TRUE;
+                        else priv->is_dragging_point = TRUE;
                         osm_gps_map_map_redraw(map);
                         return FALSE;
+                    }
+
+                    /* When the path is not editable go to the next interation,
+                     * because the rest of this loop is only used in the case
+                     * the path is editable.
+                     */
+                    if(!path_editable)
+                    {
+                        points = points->next;
+                        continue;
                     }
 
                     //add a new point if a 'breaker' has been clicked
@@ -3356,10 +3388,12 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
             OsmGpsMapPolygon* poly = polys->data;
             gboolean path_editable = FALSE;
             gboolean breakable = TRUE;
+            gboolean path_clickable = FALSE;
             OsmGpsMapTrack* track = osm_gps_map_polygon_get_track(poly);
             g_object_get(poly, "editable", &path_editable, NULL);
             g_object_get(poly, "breakable", &breakable, NULL);
-            if(path_editable)
+            g_object_get(poly, "clickable", &path_clickable, NULL);
+            if(path_editable || path_clickable)
             {
                 GSList* points = osm_gps_map_track_get_points(track);
                 gint64 shift_x = points ? osm_gps_map_polygon_shift_x (map, points, map_x0, center_x, world_px) : 0;
@@ -3391,9 +3425,26 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                         priv->is_button_down = TRUE;
                         priv->drag_point = point;
                         priv->drag_track = track;
-                        priv->is_dragging_point = TRUE;
+                        /*
+                         * If the polygon is clickable mark this point as
+                         * clicked and track if the mouse is not moved (too
+                         * far). When this track is only editable mark this
+                         * point as dragging right away.
+                         */
+                        if(path_clickable) priv->is_clicked_point = TRUE;
+                        else priv->is_dragging_point = TRUE;
                         osm_gps_map_map_redraw(map);
                         return FALSE;
+                    }
+
+                    /* When the path is not editable go to the next interation,
+                     * because the rest of this loop is only used in the case
+                     * the path is editable.
+                     */
+                    if(!path_editable)
+                    {
+                        points = points->next;
+                        continue;
                     }
 
                     //add a new point if a 'breaker' has been clicked
@@ -3503,7 +3554,7 @@ osm_gps_map_button_release (GtkWidget *widget, GdkEventButton *event)
         }
     }
 
-    if( priv->is_dragging_point)
+    if(priv->is_dragging_point)
     {
         OsmGpsMapTrack *drag_track = priv->drag_track;
         OsmGpsMapPoint *drag_point = priv->drag_point;
@@ -3514,6 +3565,12 @@ osm_gps_map_button_release (GtkWidget *widget, GdkEventButton *event)
         priv->drag_track = NULL;
         osm_gps_map_convert_screen_to_geographic(map, event->x, event->y, drag_point);
         g_signal_emit_by_name(drag_track, "point-changed", idx);
+    }
+
+    if(priv->is_clicked_point)
+    {
+        priv->is_clicked_point = FALSE;
+        g_signal_emit_by_name(priv->drag_track, "point-clicked", priv->drag_point);
     }
 
     priv->drag_counter = -1;
@@ -3541,6 +3598,21 @@ osm_gps_map_motion_notify (GtkWidget *widget, GdkEventMotion  *event)
 
     if(!priv->is_button_down)
         return FALSE;
+
+    if(priv->is_clicked_point)
+    {
+        gboolean path_editable = FALSE;
+        g_object_get(priv->drag_track, "editable", &path_editable, NULL);
+        /*
+         * If the track is also editable and the mouse is moved away from its
+         * initial position, then mark this point as dragging.
+         */
+        if(priv->is_clicked_point && path_editable && (priv->clicked_x != event->x || priv->clicked_y != event->y))
+        {
+            priv->is_dragging_point = TRUE;
+            priv->is_clicked_point = FALSE;
+        }
+    }
 
     if(priv->is_dragging_point)
     {
