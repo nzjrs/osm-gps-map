@@ -289,5 +289,234 @@ class TestOsmGpsMap(unittest.TestCase):
 		self.assertLess(g, 50)
 		self.assertLess(b, 50)
 
+	def test_drag_requests_tiles_before_release(self):
+		# Issue #49: dragging must load newly exposed tiles while the button is
+		# still held down, without spamming requests for tiny movements.
+		png = io.BytesIO()
+		tile = cairo.ImageSurface(cairo.FORMAT_RGB24, 256, 256)
+		cr = cairo.Context(tile)
+		cr.set_source_rgb(0.5, 0.5, 0.5)
+		cr.paint()
+		tile.write_to_png(png)
+		png = png.getvalue()
+
+		requested = []
+		server = Soup.Server()
+		def serve(_server, message, _path, _query):
+			requested.append(message.get_uri().to_string())
+			message.set_status(Soup.Status.OK, None)
+			message.set_response("image/png", Soup.MemoryUse.COPY, png)
+		server.add_handler(None, serve)
+		server.listen_local(0, Soup.ServerListenOptions.IPV4_ONLY)
+		self.addCleanup(server.disconnect)
+		uri = server.get_uris()[0].to_string()
+
+		def pump(seconds):
+			deadline = GLib.get_monotonic_time() + int(seconds * 1000000)
+			while GLib.get_monotonic_time() < deadline:
+				Gtk.main_iteration_do(False)
+
+		def make_map(drag_limit):
+			osm = OsmGpsMap.Map(user_agent="test/0.1",
+					    repo_uri=uri + "/#Z/#X/#Y.png",
+					    tile_cache="none://",
+					    drag_limit=drag_limit)
+			window = Gtk.OffscreenWindow()
+			self.addCleanup(window.destroy)
+			window.set_default_size(400, 300)
+			window.add(osm)
+			self.addCleanup(window.remove, osm)
+			osm.set_center_and_zoom(50.0, 13.0, 3)
+			window.show_all()
+			return osm
+
+		initial_tiles = ("/3/3/2.png", "/3/3/3.png",
+				 "/3/4/2.png", "/3/4/3.png",
+				 "/3/5/2.png", "/3/5/3.png")
+
+		def settle(osm, base):
+			deadline = GLib.get_monotonic_time() + 5000000
+			while GLib.get_monotonic_time() < deadline:
+				Gtk.main_iteration_do(False)
+				seen = requested[base:]
+				if (osm.get_property("tiles-queued") == 0 and
+				    all(any(u.endswith(t) for u in seen)
+					for t in initial_tiles)):
+					break
+			pump(0.3)
+			return len(requested)
+
+		def button_press(osm, x, y):
+			ev = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
+			ev.window = osm.get_window()
+			ev.x = x
+			ev.y = y
+			ev.button.button = 1
+			ev.state = Gdk.ModifierType.BUTTON1_MASK
+			ev.send_event = 1
+			ev.time = Gtk.get_current_event_time()
+			osm.emit("button-press-event", ev)
+
+		def motion(osm, x, y):
+			ev = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
+			ev.window = osm.get_window()
+			ev.x = x
+			ev.y = y
+			ev.state = Gdk.ModifierType.BUTTON1_MASK
+			ev.is_hint = 0
+			ev.send_event = 1
+			ev.time = Gtk.get_current_event_time()
+			osm.emit("motion-notify-event", ev)
+
+		osm = make_map(0)
+		base = settle(osm, 0)
+		alloc = osm.get_allocation()
+		x, y = alloc.width // 2, alloc.height // 2
+		button_press(osm, x, y)
+		motion(osm, x + 300, y)
+		motion(osm, x + 301, y)
+		deadline = GLib.get_monotonic_time() + 2000000
+		while (not any(u.endswith("/3/2/2.png") for u in requested[base:]) and
+		       GLib.get_monotonic_time() < deadline):
+			Gtk.main_iteration_do(False)
+		self.assertTrue(
+			any(u.endswith("/3/2/2.png") for u in requested[base:]),
+			"dragging did not request newly exposed tile /3/2/2.png")
+
+		tiny = make_map(0)
+		before = len(requested)
+		base = settle(tiny, before)
+		changes = []
+		tiny.connect("changed", lambda *_: changes.append(True))
+		alloc = tiny.get_allocation()
+		x, y = alloc.width // 2, alloc.height // 2
+		button_press(tiny, x, y)
+		motion(tiny, x + 1, y)
+		motion(tiny, x + 2, y)
+		pump(0.8)
+		self.assertEqual(requested[base:], [],
+				 "tiny drag unexpectedly requested tiles")
+		self.assertEqual(changes, [], "tiny drag unexpectedly redrew map")
+
+class TestDragHandling(unittest.TestCase):
+	def setUp(self):
+		self.osm = OsmGpsMap.Map(map_source=OsmGpsMap.MapSource_t.NULL,
+					 drag_limit=10)
+		self.window = Gtk.OffscreenWindow()
+		self.addCleanup(self.window.destroy)
+		self.window.set_default_size(400, 300)
+		self.window.add(self.osm)
+		self.osm.set_center_and_zoom(50.0, 13.0, 3)
+		self.window.show_all()
+		self.flush_idle()
+
+	def flush_idle(self):
+		done = []
+		GLib.idle_add(done.append, True)
+		deadline = GLib.get_monotonic_time() + 2000000
+		while not done and GLib.get_monotonic_time() < deadline:
+			GLib.MainContext.default().iteration(False)
+		self.assertTrue(done, "idle callbacks did not complete")
+
+	def button(self, press, x, y):
+		type = Gdk.EventType.BUTTON_PRESS if press else Gdk.EventType.BUTTON_RELEASE
+		event = Gdk.Event.new(type)
+		event.window = self.osm.get_window()
+		event.x, event.y = x, y
+		event.button.button = 1
+		event.state = Gdk.ModifierType.BUTTON1_MASK
+		self.osm.emit("button-press-event" if press else "button-release-event", event)
+
+	def motion(self, x, y, down=True):
+		event = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
+		event.window = self.osm.get_window()
+		event.x, event.y = x, y
+		event.state = Gdk.ModifierType.BUTTON1_MASK if down else 0
+		self.osm.emit("motion-notify-event", event)
+
+	def test_release_at_reanchor_clears_preview_offset(self):
+		point = self.osm.convert_screen_to_geographic(200, 150)
+		changes = []
+		self.osm.connect("changed", lambda *_: changes.append(True))
+		start_x = self.osm.get_property("map-x")
+		self.button(True, 200, 150)
+		self.motion(300, 150)
+		self.flush_idle()
+		self.assertEqual(self.osm.get_property("map-x"), start_x - 100)
+		self.assertEqual(len(changes), 1)
+		anchored = self.osm.convert_geographic_to_screen(point)
+		self.motion(320, 165)
+		self.button(False, 300, 150)
+		self.flush_idle()
+		self.assertEqual(self.osm.convert_geographic_to_screen(point), anchored)
+		self.assertEqual(len(changes), 1)
+
+	def test_release_clears_preview_before_changed_signal(self):
+		point = self.osm.convert_screen_to_geographic(200, 150)
+		self.button(True, 200, 150)
+		self.motion(300, 150)
+		self.flush_idle()
+		self.motion(320, 165)
+		preview = self.osm.convert_geographic_to_screen(point)
+		changed = []
+		self.osm.connect("changed", lambda *_: changed.append(
+			self.osm.convert_geographic_to_screen(point)))
+		self.button(False, 320, 165)
+		self.assertEqual(changed, [preview])
+		self.assertEqual(self.osm.convert_geographic_to_screen(point), preview)
+
+	def test_cancelled_drag_does_not_contaminate_next_click(self):
+		point = self.osm.convert_screen_to_geographic(200, 150)
+		initial = self.osm.convert_geographic_to_screen(point)
+		self.button(True, 200, 150)
+		self.motion(220, 150)
+		self.window.hide()
+		self.window.show_all()
+		self.motion(220, 150, down=False)
+		self.button(True, 200, 150)
+		self.motion(205, 150)
+		self.button(False, 205, 150)
+		self.flush_idle()
+		self.assertEqual(self.osm.convert_geographic_to_screen(point), initial)
+
+	def test_destroy_from_release_changed_handler(self):
+		self.button(True, 200, 150)
+		self.motion(300, 150)
+		self.osm.connect("changed", lambda *_: self.window.destroy())
+		self.button(False, 300, 150)
+		self.flush_idle()
+
+	def test_destroy_from_drag_changed_handler(self):
+		self.osm.connect("changed", lambda *_: self.window.destroy())
+		self.button(True, 200, 150)
+		self.motion(300, 150)
+		self.flush_idle()
+
+	def test_zoom_while_drag_offset_pending(self):
+		self.button(True, 200, 150)
+		self.motion(220, 165)
+		self.osm.set_zoom(4)
+		zoom_x = self.osm.get_property("map-x")
+		zoom_y = self.osm.get_property("map-y")
+		self.flush_idle()
+		self.assertEqual(self.osm.get_property("map-x"), zoom_x - 20)
+		self.assertEqual(self.osm.get_property("map-y"), zoom_y - 15)
+		self.button(False, 220, 165)
+		self.flush_idle()
+		self.assertEqual(self.osm.get_property("map-x"), zoom_x - 20)
+		self.assertEqual(self.osm.get_property("map-y"), zoom_y - 15)
+
+	def test_release_before_zoom_redraw_keeps_new_origin(self):
+		self.button(True, 200, 150)
+		self.motion(300, 150)
+		self.flush_idle()
+		self.osm.set_zoom(4)
+		zoom_x = self.osm.get_property("map-x")
+		zoom_y = self.osm.get_property("map-y")
+		self.button(False, 300, 150)
+		self.flush_idle()
+		self.assertEqual(self.osm.get_property("map-x"), zoom_x)
+		self.assertEqual(self.osm.get_property("map-y"), zoom_y)
+
 if __name__ == "__main__":
 	unittest.main()
