@@ -2953,10 +2953,22 @@ osm_gps_map_class_init (OsmGpsMapClass *klass)
                   g_cclosure_marshal_VOID__VOID, G_TYPE_NONE, 0);
 }
 
+/* C / truncates toward 0; tile index must floor like fill_tiles_pixel(). */
+static inline int
+floor_div_tile (int px)
+{
+    int tile = px / TILESIZE;
+
+    if (px < 0 && (px % TILESIZE) != 0)
+        tile--;
+
+    return tile;
+}
+
 /**
  * osm_gps_map_download_maps:
  * @map: a #OsmGpsMap widget
- * @pt1: (in): nort west corner
+ * @pt1: (in): north west corner
  * @pt2: (in): south east corner
  * @zoom_start: (in): start of zoom range
  * @zoom_end: (in): end of zoom range
@@ -2964,55 +2976,150 @@ osm_gps_map_class_init (OsmGpsMapClass *klass)
  * Downloads all tiles over the supplied zoom range in the rectangular
  * region specified by pt1 (north west corner) to pt2 (south east corner)
  *
+ * <warning>
+ * <para>
+ * This is a bulk prefetch and can queue a lot of work: at most 128 tiles
+ * per axis per zoom. It stops queueing when MAX_DOWNLOAD_TILES (10000)
+ * tiles are already pending. Do not call it on tile.openstreetmap.org
+ * (%OSM_GPS_MAP_SOURCE_OPENSTREETMAP):
+ * the OSMF tile usage policy forbids bulk downloading. Only prefetch from
+ * sources whose operator allows it. Tiles are written only to the on-disk
+ * cache, so a cache directory and a download source are required.
+ * </para>
+ * </warning>
+ *
  **/
 void
 osm_gps_map_download_maps (OsmGpsMap *map, OsmGpsMapPoint *pt1, OsmGpsMapPoint *pt2, int zoom_start, int zoom_end)
 {
     OsmGpsMapPrivate *priv = map->priv;
+    const int max_axis_tiles = 128; /* #2 sanity limit per axis and zoom */
+    float rlat1, rlon1, rlat2, rlon2;
+    int zoom;
 
-    if (pt1 && pt2) {
+    if (!pt1 || !pt2)
+        return;
+
+    if (!isfinite(pt1->rlat) || !isfinite(pt1->rlon) ||
+        !isfinite(pt2->rlat) || !isfinite(pt2->rlon))
+        return;
+
+    /* keep float-to-int casts inside the projection's valid range */
+    rlat1 = CLAMP(pt1->rlat, -MAX_LAT, MAX_LAT);
+    rlon1 = CLAMP(pt1->rlon, -M_PI, M_PI);
+    rlat2 = CLAMP(pt2->rlat, -MAX_LAT, MAX_LAT);
+    rlon2 = CLAMP(pt2->rlon, -M_PI, M_PI);
+
+    if (priv->cache_dir == NULL) {
+        g_warning("download_maps needs an on-disk tile cache to keep prefetched tiles");
+        return;
+    }
+
+    if (priv->map_source == OSM_GPS_MAP_SOURCE_NULL &&
+        (priv->repo_uri == NULL || g_strcmp0(priv->repo_uri, "none://") == 0)) {
+        g_warning("download_maps needs a tile source");
+        return;
+    }
+
+    if (priv->min_zoom > priv->max_zoom) {
+        g_warning("download_maps needs valid zoom limits");
+        return;
+    }
+
+    zoom_end = CLAMP(zoom_end, priv->min_zoom, priv->max_zoom);
+    zoom_start = CLAMP(zoom_start, priv->min_zoom, priv->max_zoom);
+    if (zoom_start > zoom_end) {
+        int tmp = zoom_start;
+        zoom_start = zoom_end;
+        zoom_end = tmp;
+    }
+
+    for (zoom = zoom_start; zoom <= zoom_end; zoom++) {
         gchar *filename;
-        int i,j,zoom;
+        int i, j, x1, y1, x2, y2, max_tile;
+        int geo_x1, geo_y1, geo_x2, geo_y2;
         int num_tiles = 0;
-        zoom_end = CLAMP(zoom_end, priv->min_zoom, priv->max_zoom);
-        zoom_start = CLAMP(zoom_start, priv->min_zoom, priv->max_zoom);
+        gint64 nx, ny;
+        double tile_scale = (1 << zoom) / 2.0;
 
-        for(zoom=zoom_start; zoom<=zoom_end; zoom++) {
-            int x1,y1,x2,y2;
+        x1 = floor_div_tile(lon2pixel(zoom, rlon1));
+        y1 = floor_div_tile(lat2pixel(zoom, rlat1));
+        x2 = floor_div_tile(lon2pixel(zoom, rlon2));
+        y2 = floor_div_tile(lat2pixel(zoom, rlat2));
 
-            x1 = (int)floorf((float)lon2pixel(zoom, pt1->rlon) / (float)TILESIZE);
-            y1 = (int)floorf((float)lat2pixel(zoom, pt1->rlat) / (float)TILESIZE);
-
-            x2 = (int)floorf((float)lon2pixel(zoom, pt2->rlon) / (float)TILESIZE);
-            y2 = (int)floorf((float)lat2pixel(zoom, pt2->rlat) / (float)TILESIZE);
-
-            /* check for insane ranges */
-            if ( (x2-x1) * (y2-y1) > MAX_DOWNLOAD_TILES ) {
-                g_warning("Aborting download of zoom level %d and up, because "
-                          "number of tiles would exceed %d", zoom, MAX_DOWNLOAD_TILES);
-                break;
-            }
-
-            /* loop x1-x2 */
-            for(i=x1; i<=x2; i++) {
-                /* loop y1 - y2 */
-                for(j=y1; j<=y2; j++) {
-                    /* x = i, y = j */
-                    filename = g_strdup_printf("%s%c%d%c%d%c%d.%s",
-                                    priv->cache_dir, G_DIR_SEPARATOR,
-                                    zoom, G_DIR_SEPARATOR,
-                                    i, G_DIR_SEPARATOR,
-                                    j,
-                                    priv->image_format);
-                    if (!g_file_test(filename, G_FILE_TEST_EXISTS)) {
-                        osm_gps_map_download_tile(map, zoom, i, j, FALSE);
-                        num_tiles++;
-                    }
-                    g_free(filename);
-                }
-            }
-            g_debug("DL @Z:%d = %d tiles", zoom, num_tiles);
+        /* corners may be supplied in either order */
+        if (x1 > x2) {
+            int tmp = x1;
+            x1 = x2;
+            x2 = tmp;
         }
+        if (y1 > y2) {
+            int tmp = y1;
+            y1 = y2;
+            y2 = tmp;
+        }
+
+        max_tile = (1 << zoom) - 1;
+        geo_x1 = CLAMP((int)floor(tile_scale * (1.0 + MIN(rlon1, rlon2) / M_PI)), 0, max_tile);
+        geo_x2 = CLAMP((int)floor(tile_scale * (1.0 + MAX(rlon1, rlon2) / M_PI)), 0, max_tile);
+        geo_y1 = CLAMP((int)floor(tile_scale * (1.0 - atanh(sin(MAX(rlat1, rlat2))) / M_PI)), 0, max_tile);
+        geo_y2 = CLAMP((int)floor(tile_scale * (1.0 - atanh(sin(MIN(rlat1, rlat2))) / M_PI)), 0, max_tile);
+        x1 = MIN(x1, geo_x1);
+        x2 = MAX(x2, geo_x2);
+        y1 = MIN(y1, geo_y1);
+        y2 = MAX(y2, geo_y2);
+
+        /* +180 deg and the poles map one tile past the edge; clamp them in */
+        x1 = CLAMP(x1, 0, max_tile);
+        x2 = CLAMP(x2, 0, max_tile);
+        y1 = CLAMP(y1, 0, max_tile);
+        y2 = CLAMP(y2, 0, max_tile);
+
+        /* inclusive counts; gint64 avoids overflow at high zoom */
+        nx = (gint64)(x2 - x1 + 1);
+        ny = (gint64)(y2 - y1 + 1);
+        if (nx > max_axis_tiles || ny > max_axis_tiles ||
+            nx * ny > MAX_DOWNLOAD_TILES) {
+            x1 = geo_x1;
+            x2 = geo_x2;
+            y1 = geo_y1;
+            y2 = geo_y2;
+            nx = (gint64)(x2 - x1 + 1);
+            ny = (gint64)(y2 - y1 + 1);
+        }
+        if (nx > max_axis_tiles || ny > max_axis_tiles ||
+            nx * ny > MAX_DOWNLOAD_TILES) {
+            g_warning("Aborting download of zoom level %d and up, because "
+                      "number of tiles would exceed the prefetch limit", zoom);
+            break;
+        }
+
+        /* loop x1-x2 */
+        for(i=x1; i<=x2; i++) {
+            /* loop y1 - y2 */
+            for(j=y1; j<=y2; j++) {
+                /* x = i, y = j */
+                filename = g_strdup_printf("%s%c%d%c%d%c%d.%s",
+                                priv->cache_dir, G_DIR_SEPARATOR,
+                                zoom, G_DIR_SEPARATOR,
+                                i, G_DIR_SEPARATOR,
+                                j,
+                                priv->image_format);
+                if (!g_file_test(filename, G_FILE_TEST_EXISTS)) {
+                    /* live count catches handlers that queue on notify */
+                    if (g_hash_table_size(priv->tile_queue) >= MAX_DOWNLOAD_TILES) {
+                        g_warning("Aborting download because %d tiles are "
+                                  "already queued", MAX_DOWNLOAD_TILES);
+                        g_free(filename);
+                        return;
+                    }
+                    osm_gps_map_download_tile(map, zoom, i, j, FALSE);
+                    num_tiles++;
+                }
+                g_free(filename);
+            }
+        }
+        g_debug("DL @Z:%d = %d tiles", zoom, num_tiles);
     }
 }
 
