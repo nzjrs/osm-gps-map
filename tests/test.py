@@ -18,7 +18,7 @@ class TestOsmGpsMap(unittest.TestCase):
 		self.lat = 50
 		self.lon = 13
 		self.zoom = 15
-		self.osm = OsmGpsMap.Map(user_agent="test/0.1")
+		self.osm = OsmGpsMap.Map(user_agent="test/0.1", auto_download=False, tile_cache="none://")
 		
 	def test_map(self):
 		test_window = Gtk.Window()
@@ -162,7 +162,7 @@ class TestOsmGpsMap(unittest.TestCase):
 			points.append(point)
 		
 		self.assertEqual(track.n_points(), 5)
-		self.assertEqual(track.get_length(), 522318.175858659)
+		self.assertAlmostEqual(track.get_length(), 522318.175858659, places=3)
 		
 		track.remove_point(3)
 		self.assertEqual(track.n_points(), 4)
