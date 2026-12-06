@@ -289,5 +289,414 @@ class TestOsmGpsMap(unittest.TestCase):
 		self.assertLess(g, 50)
 		self.assertLess(b, 50)
 
+	def _pump_until(self, predicate, timeout=4.0):
+		deadline = GLib.get_monotonic_time() + int(timeout * 1000000)
+		while GLib.get_monotonic_time() < deadline:
+			Gtk.main_iteration_do(False)
+			if predicate():
+				return True
+		return predicate()
+
+	def _pump(self, timeout=0.5):
+		deadline = GLib.get_monotonic_time() + int(timeout * 1000000)
+		while GLib.get_monotonic_time() < deadline:
+			Gtk.main_iteration_do(False)
+
+	def _visible_tile_count(self, osm):
+		width = osm.get_allocated_width()
+		height = osm.get_allocated_height()
+		tile_x0 = osm.get_property("map-x") // 256
+		tile_y0 = osm.get_property("map-y") // 256
+		offset_x = tile_x0 * 256 - osm.get_property("map-x")
+		offset_y = tile_y0 * 256 - osm.get_property("map-y")
+		tiles_nx = (width - offset_x) // 256 + 1
+		tiles_ny = (height - offset_y) // 256 + 1
+		return tiles_nx * tiles_ny
+
+	def _visible_tile_paths(self, osm, zoom_offset=0):
+		# Mirrors osm_gps_map_fill_tiles_pixel and osm_gps_map_load_tile,
+		# including the effective (clamped) tile zoom offset.
+		width = osm.get_allocated_width()
+		height = osm.get_allocated_height()
+		map_x = osm.get_property("map-x")
+		map_y = osm.get_property("map-y")
+		zoom = osm.get_property("zoom")
+		tile_x0 = map_x // 256
+		tile_y0 = map_y // 256
+		offset_x = tile_x0 * 256 - map_x
+		offset_y = tile_y0 * 256 - map_y
+		tiles_nx = (width - offset_x) // 256 + 1
+		tiles_ny = (height - offset_y) // 256 + 1
+		offset = max(0, min(zoom_offset, zoom))
+		paths = set()
+		for i in range(tile_x0, tile_x0 + tiles_nx):
+			for j in range(tile_y0, tile_y0 + tiles_ny):
+				if 0 <= i < (1 << zoom) and 0 <= j < (1 << zoom):
+					paths.add("/%d/%d/%d.png" %
+						  (zoom - offset, i >> offset, j >> offset))
+		return paths
+
+	def test_90_viewport_cancel_stale_redraw_tiles(self):
+		requested = []
+		messages = {}
+		tile = cairo.ImageSurface(cairo.FORMAT_RGB24, 256, 256)
+		cr = cairo.Context(tile)
+		cr.set_source_rgb(1, 0, 0)
+		cr.paint()
+		buffer = io.BytesIO()
+		tile.write_to_png(buffer)
+		server = Soup.Server()
+		def serve(_server, message, _path, _query):
+			path = message.get_uri().get_path()
+			requested.append(path)
+			messages[path] = message
+			message.set_status(Soup.Status.OK, None)
+			message.set_response("image/png", Soup.MemoryUse.COPY, buffer.getvalue())
+			message.pause()
+		server.add_handler(None, serve)
+		server.listen_local(0, Soup.ServerListenOptions.IPV4_ONLY)
+		self.addCleanup(server.disconnect)
+		base = server.get_uris()[0].to_string().rstrip("/")
+
+		osm = OsmGpsMap.Map(user_agent="test/0.1",
+				    repo_uri=base + "/#Z/#X/#Y.png",
+				    tile_cache="none://")
+		window = Gtk.OffscreenWindow()
+		window.set_default_size(512, 512)
+		window.add(osm)
+		self.addCleanup(window.destroy)
+		window.show_all()
+
+		osm.set_center_and_zoom(50.0, 13.0, 5)
+		self.assertTrue(self._pump_until(
+			lambda: any(p.startswith("/5/") for p in requested)
+			and osm.get_property("tiles-queued") == self._visible_tile_count(osm)))
+		queued_z5 = osm.get_property("tiles-queued")
+		self.assertEqual(queued_z5, self._visible_tile_count(osm))
+		self.assertTrue(any(p.startswith("/5/") for p in requested))
+
+		pt1 = OsmGpsMap.MapPoint.new_degrees(10.0, 10.0)
+		pt2 = OsmGpsMap.MapPoint.new_degrees(11.0, 11.0)
+		osm.download_maps(pt1, pt2, 7, 7)
+		self.assertEqual(osm.get_property("tiles-queued"), queued_z5 + 1)
+		self.assertFalse(any(p.startswith("/7/") for p in requested))
+
+		osm.set_zoom(6)
+		queued_z6 = self._visible_tile_count(osm)
+		self.assertTrue(self._pump_until(
+			lambda: osm.get_property("tiles-queued") == queued_z6 + 1
+			and any(p.startswith("/6/") for p in requested)
+			and any(p.startswith("/7/") for p in requested)))
+		self.assertEqual(osm.get_property("tiles-queued"), queued_z6 + 1)
+
+		old_z6 = set(p for p in requested if p.startswith("/6/"))
+		osm.set_center_and_zoom(50.0, 90.0, 6)
+		queued_pan = self._visible_tile_count(osm)
+		self.assertTrue(self._pump_until(
+			lambda: osm.get_property("tiles-queued") == queued_pan + 1
+			and any(p.startswith("/6/") and p not in old_z6
+				for p in requested)))
+		self.assertEqual(osm.get_property("tiles-queued"), queued_pan + 1)
+
+		path = next(p for p in requested if p.startswith("/7/"))
+		osm.set_center_and_zoom(10.5, 10.5, 7)
+		osm.map_redraw()
+		messages[path].unpause()
+
+		def center_is_red():
+			pixbuf = window.get_pixbuf()
+			if pixbuf is None:
+				return False
+			i = (pixbuf.get_height() // 2 * pixbuf.get_rowstride() +
+			     pixbuf.get_width() // 2 * pixbuf.get_n_channels())
+			return pixbuf.get_pixels()[i:i + 3] == b"\xff\x00\x00"
+
+		self.assertTrue(self._pump_until(center_is_red))
+
+	def test_90_tile_zoom_offset_keeps_new_tiles(self):
+		requested = []
+		server = Soup.Server()
+		def serve(_server, message, _path, _query):
+			requested.append(message.get_uri().get_path())
+			message.pause()
+		server.add_handler(None, serve)
+		server.listen_local(0, Soup.ServerListenOptions.IPV4_ONLY)
+		self.addCleanup(server.disconnect)
+		base = server.get_uris()[0].to_string().rstrip("/")
+
+		osm = OsmGpsMap.Map(user_agent="test/0.1",
+				    repo_uri=base + "/#Z/#X/#Y.png",
+				    tile_cache="none://",
+				    tile_zoom_offset=1)
+		window = Gtk.OffscreenWindow()
+		window.set_default_size(256, 256)
+		window.add(osm)
+		self.addCleanup(window.destroy)
+		window.show_all()
+
+		osm.set_center_and_zoom(50.0, 13.0, 5)
+		expected_z4 = self._visible_tile_paths(osm, 1)
+		self.assertTrue(expected_z4)
+		self.assertTrue(self._pump_until(
+			lambda: any(p.startswith("/4/") for p in requested)
+			and osm.get_property("tiles-queued") == len(expected_z4)))
+
+		osm.set_zoom(6)
+		expected_z5 = self._visible_tile_paths(osm, 1)
+		self.assertTrue(expected_z5)
+		self.assertTrue(self._pump_until(
+			lambda: any(p.startswith("/5/") for p in requested)
+			and osm.get_property("tiles-queued") == len(expected_z5)))
+
+		# After the stale zoom-4 downloads are cancelled, exactly the new
+		# zoom-5 viewport tiles survive. A synchronous redraw must not add
+		# a download: every visible tile is already queued and no stale
+		# entry was kept.
+		self.assertEqual(osm.get_property("tiles-queued"), len(expected_z5))
+		osm.map_redraw()
+		self.assertEqual(osm.get_property("tiles-queued"), len(expected_z5))
+
+	def test_90_pan_back_before_stale_cancel_reloads_tiles(self):
+		class BusyLayer(GObject.GObject, OsmGpsMap.MapLayer):
+			def __init__(self):
+				GObject.GObject.__init__(self)
+				self.busy = False
+
+			def do_draw(self, gpsmap, cr):
+				pass
+
+			def do_render(self, gpsmap):
+				pass
+
+			def do_busy(self):
+				return self.busy
+
+			def do_button_press(self, gpsmap, event):
+				return False
+
+		GObject.type_register(BusyLayer)
+		layer = BusyLayer()
+
+		tile = cairo.ImageSurface(cairo.FORMAT_RGB24, 256, 256)
+		cr = cairo.Context(tile)
+		cr.set_source_rgb(1, 0, 0)
+		cr.paint()
+		buffer = io.BytesIO()
+		tile.write_to_png(buffer)
+
+		requested = []
+		pending = []
+		server = Soup.Server()
+		def serve(_server, message, _path, _query):
+			requested.append(message.get_uri().get_path())
+			pending.append(message)
+			message.set_status(Soup.Status.OK, None)
+			message.set_response("image/png", Soup.MemoryUse.COPY,
+					     buffer.getvalue())
+			message.pause()
+		server.add_handler(None, serve)
+		server.listen_local(0, Soup.ServerListenOptions.IPV4_ONLY)
+		self.addCleanup(server.disconnect)
+		base = server.get_uris()[0].to_string().rstrip("/")
+
+		osm = OsmGpsMap.Map(user_agent="test/0.1",
+				    repo_uri=base + "/#Z/#X/#Y.png",
+				    tile_cache="none://",
+				    tile_zoom_offset=1)
+		osm.layer_add(layer)
+		window = Gtk.OffscreenWindow()
+		window.set_default_size(256, 256)
+		window.add(osm)
+		self.addCleanup(window.destroy)
+		window.show_all()
+
+		osm.set_center_and_zoom(50.0, 13.0, 5)
+		home = self._visible_tile_paths(osm, 1)
+		self.assertTrue(home)
+		self.assertTrue(self._pump_until(
+			lambda: home <= set(requested)
+			and osm.get_property("tiles-queued") == len(home)))
+		self._pump(0.2)
+		before = dict((p, requested.count(p)) for p in home)
+
+		# Pan away and back before the stale entries are removed. The
+		# pan-back redraw sees the old entries still queued and cannot
+		# request them; only a redraw scheduled after the cancellations
+		# can reload them.
+		osm.set_center(50.0, 90.0)
+		osm.map_redraw()
+		osm.set_center(50.0, 13.0)
+		osm.map_redraw()
+		self.assertGreater(osm.get_property("tiles-queued"), len(home))
+
+		# Swallow the already queued redraws so only a redraw scheduled
+		# after the stale cancellations can reload the tiles.
+		layer.busy = True
+		GLib.idle_add(lambda: setattr(layer, "busy", False) or False)
+
+		self.assertTrue(self._pump_until(
+			lambda: all(requested.count(p) > before[p] for p in home)
+			and osm.get_property("tiles-queued") == len(home)))
+		self.assertFalse(layer.busy)
+		self.assertEqual(osm.get_property("tiles-queued"), len(home))
+
+		osm.set_center(50.0, 90.0)
+		osm.map_redraw()
+		osm.set_center(50.0, 13.0)
+		osm.map_redraw()
+		layer.busy = True
+		GLib.idle_add(lambda: setattr(layer, "busy", False) or False)
+		osm.download_cancel_all()
+		self.assertTrue(self._pump_until(lambda: osm.get_property("tiles-queued") == 0))
+		self._pump(0.2)
+		self.assertEqual(osm.get_property("tiles-queued"), 0)
+
+		before = dict((p, requested.count(p)) for p in home)
+		osm.map_redraw()
+		self.assertTrue(self._pump_until(
+			lambda: all(requested.count(p) > before[p] for p in home)
+			and osm.get_property("tiles-queued") == len(home)))
+
+		path = "/4/8/5.png"
+		self.assertIn(path, home)
+		before = requested.count(path)
+		osm.set_center(50.0, 90.0)
+		osm.map_redraw()
+		point = OsmGpsMap.MapPoint.new_degrees(50.0, 13.0)
+		osm.download_maps(point, point, 4, 4)
+
+		def tile_retried():
+			# The session opens at most two connections per host. Free the
+			# paused responses so the queued explicit retry is not stuck
+			# behind unrelated paused tile requests.
+			while pending:
+				pending.pop().unpause()
+			return requested.count(path) > before
+
+		self.assertTrue(self._pump_until(tile_retried))
+
+	def test_90_explicit_retry_survives_viewport_cancel(self):
+		tile = cairo.ImageSurface(cairo.FORMAT_RGB24, 256, 256)
+		cr = cairo.Context(tile)
+		cr.set_source_rgb(1, 0, 0)
+		cr.paint()
+		buffer = io.BytesIO()
+		tile.write_to_png(buffer)
+		png = buffer.getvalue()
+
+		path = "/4/8/5.png"
+		requested = []
+		server = Soup.Server()
+		def serve(_server, message, _path, _query):
+			requested.append(message.get_uri().get_path())
+			message.set_status(Soup.Status.OK, None)
+			message.set_response("image/png", Soup.MemoryUse.COPY, png)
+			# Keep the shared background tile in flight so its entry can
+			# be inspected after the viewport moves away.
+			if requested[-1] == path:
+				message.pause()
+		server.add_handler(None, serve)
+		server.listen_local(0, Soup.ServerListenOptions.IPV4_ONLY)
+		self.addCleanup(server.disconnect)
+		base = server.get_uris()[0].to_string().rstrip("/")
+
+		osm = OsmGpsMap.Map(user_agent="test/0.1",
+				    repo_uri=base + "/#Z/#X/#Y.png",
+				    tile_cache="none://",
+				    tile_zoom_offset=1)
+		window = Gtk.OffscreenWindow()
+		window.set_default_size(256, 256)
+		window.add(osm)
+		self.addCleanup(window.destroy)
+		window.show_all()
+
+		osm.set_center_and_zoom(50.0, 13.0, 5)
+		self.assertIn(path, self._visible_tile_paths(osm, 1))
+		self.assertTrue(self._pump_until(
+			lambda: path in requested
+			and osm.get_property("tiles-queued") == 1))
+		before = requested.count(path)
+
+		# The viewport cancels the in-flight background tile, then an
+		# explicit request finds the cancelled entry and retries it.
+		osm.set_center(50.0, 90.0)
+		osm.map_redraw()
+		point = OsmGpsMap.MapPoint.new_degrees(50.0, 13.0)
+		osm.download_maps(point, point, 4, 4)
+		osm.set_property("auto-download", False)
+
+		self.assertTrue(self._pump_until(
+			lambda: requested.count(path) > before
+			and osm.get_property("tiles-queued") <= 1))
+		self.assertEqual(osm.get_property("tiles-queued"), 1)
+
+		# A later viewport move must not cancel the explicit retry.
+		osm.set_center(50.0, 120.0)
+		osm.map_redraw()
+		self._pump(0.5)
+		self.assertEqual(osm.get_property("tiles-queued"), 1)
+
+	def test_missing_tiles_404_is_safe(self):
+		requests = []
+		server = Soup.Server()
+		def serve(_server, message, _path, _query):
+			requests.append(message.get_uri().get_path())
+			message.set_status(Soup.Status.NOT_FOUND, None)
+		server.add_handler(None, serve)
+		server.listen_local(0, Soup.ServerListenOptions.IPV4_ONLY)
+		self.addCleanup(server.disconnect)
+		base = server.get_uris()[0].to_string().rstrip("/")
+
+		osm = OsmGpsMap.Map(user_agent="test/0.1",
+				    repo_uri=base + "/#Z/#X/#Y.png",
+				    tile_cache="none://")
+		window = Gtk.OffscreenWindow()
+		window.set_default_size(256, 256)
+		window.add(osm)
+		self.addCleanup(window.destroy)
+		window.show_all()
+
+		osm.set_center_and_zoom(50.0, 13.0, 5)
+		self.assertTrue(self._pump_until(
+			lambda: any(p.startswith("/5/") for p in requests)
+			and osm.get_property("tiles-queued") == 0))
+		self._pump(0.2)
+		first = len(requests)
+
+		osm.set_center(50.0, 13.0)
+		self._pump(0.5)
+		self.assertEqual(len(requests), first)
+		self.assertEqual(osm.get_property("tiles-queued"), 0)
+
+	def test_queued_tiles_and_cancel_all_after_dispose(self):
+		server = Soup.Server()
+		def serve(_server, message, _path, _query):
+			message.pause()
+		server.add_handler(None, serve)
+		server.listen_local(0, Soup.ServerListenOptions.IPV4_ONLY)
+		self.addCleanup(server.disconnect)
+		base = server.get_uris()[0].to_string().rstrip("/")
+
+		osm = OsmGpsMap.Map(user_agent="test/0.1",
+				    repo_uri=base + "/#Z/#X/#Y.png",
+				    tile_cache="none://")
+		window = Gtk.OffscreenWindow()
+		window.set_default_size(256, 256)
+		window.add(osm)
+		window.show_all()
+		destroyed = False
+		try:
+			osm.set_center_and_zoom(50.0, 13.0, 5)
+			self.assertTrue(self._pump_until(
+				lambda: osm.get_property("tiles-queued") > 0))
+			window.destroy()
+			destroyed = True
+			self.assertEqual(osm.get_property("tiles-queued"), 0)
+			osm.download_cancel_all()
+			self._pump(0.5)
+		finally:
+			if not destroyed:
+				window.destroy()
+
 if __name__ == "__main__":
 	unittest.main()
