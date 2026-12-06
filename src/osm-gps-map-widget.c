@@ -1062,7 +1062,7 @@ osm_gps_map_load_tile (OsmGpsMap *map, cairo_t *cr, int zoom, int x, int y, int 
 
     g_debug("Load actual tile %d,%d (%d,%d) z:%d", x, y, offset_x, offset_y, zoom);
 
-    if (priv->map_source == OSM_GPS_MAP_SOURCE_NULL && priv->repo_uri == NULL) {
+    if (priv->repo_uri == NULL || g_strcmp0(priv->repo_uri, "none://") == 0) {
         osm_gps_map_blit_tile(map, priv->null_tile, cr, offset_x, offset_y,
                               priv->map_zoom, target_x, target_y);
         return;
@@ -1217,10 +1217,15 @@ osm_gps_map_print_track (OsmGpsMap *map, OsmGpsMapTrack *track, cairo_t *cr)
             /* instead of drawing to (x, y), draw a first segment to the date change line,
                and a second segment from the other date change line to (x, y) */
             int interm_y;
+            int dx;
             if (last_lon > 0)
             {
                 /* tp->rlon is < 0 */
-                interm_y = (int)(last_y + (float)(y - last_y) / (float)((x + double_pi) - last_x) * (float)(x_pi - last_x));
+                dx = (x + double_pi) - last_x;
+                if (dx == 0)
+                    interm_y = (last_y + y) / 2;
+                else
+                    interm_y = (int)(last_y + (float)(y - last_y) / (float)dx * (float)(x_pi - last_x));
                 cairo_line_to(cr, x_pi, interm_y);
                 cairo_stroke(cr);
                 cairo_move_to(cr, x_minus_pi, interm_y);
@@ -1228,13 +1233,17 @@ osm_gps_map_print_track (OsmGpsMap *map, OsmGpsMapTrack *track, cairo_t *cr)
             else
             {
                 /* tp->rlon is > 0 */
-                interm_y = (int)(last_y + (float)(y - last_y) / (float)((x - double_pi) - last_x) * (float)(x_minus_pi - last_x));
+                dx = (x - double_pi) - last_x;
+                if (dx == 0)
+                    interm_y = (last_y + y) / 2;
+                else
+                    interm_y = (int)(last_y + (float)(y - last_y) / (float)dx * (float)(x_minus_pi - last_x));
                 cairo_line_to(cr, x_minus_pi, interm_y);
                 cairo_stroke(cr);
                 cairo_move_to(cr, x_pi, interm_y);
             }
-            max_x = x_pi;
-            min_x = x_minus_pi;
+            max_x = MAX(x_pi, max_x);
+            min_x = MIN(x_minus_pi, min_x);
         }
 
         cairo_line_to(cr, x, y);
@@ -1246,8 +1255,15 @@ osm_gps_map_print_track (OsmGpsMap *map, OsmGpsMapTrack *track, cairo_t *cr)
 
             if(pt != points)
             {
+                double midpoint_x = (last_x + x) / 2.0;
+                if (fabs(tp->rlon - last_lon) > M_PI) {
+                    float midpoint_lon = (tp->rlon + last_lon) / 2.0f;
+                    midpoint_lon += (midpoint_lon > 0 ||
+                                     (midpoint_lon == 0 && priv->center_rlon < 0)) ? -M_PI : M_PI;
+                    midpoint_x = lon2pixel(priv->map_zoom, midpoint_lon) - map_x0;
+                }
                 cairo_set_source_rgba (cr, color.red, color.green, color.blue, alpha*0.75);
-                cairo_arc(cr, (last_x + x)/2.0, (last_y+y)/2.0, DOT_RADIUS, 0.0, 2*M_PI);
+                cairo_arc(cr, midpoint_x, (last_y+y)/2.0, DOT_RADIUS, 0.0, 2*M_PI);
                 cairo_stroke(cr);
                 cairo_set_source_rgba (cr, color.red, color.green, color.blue, alpha);
             }
@@ -1470,8 +1486,6 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
     OsmGpsMapPrivate *priv = map->priv;
     GtkWidget *widget = GTK_WIDGET(map);
 
-    priv->idle_map_redraw = 0;
-
     /* dont't redraw if we have not been shown yet */
     if (!priv->pixmap)
         return FALSE;
@@ -1483,8 +1497,11 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
         GSList *list;
         for(list = priv->layers; list != NULL; list = list->next) {
             OsmGpsMapLayer *layer = list->data;
-            if (osm_gps_map_layer_busy(layer))
+            if (osm_gps_map_layer_busy(layer)) {
+                if (!priv->is_dragging)
+                    osm_gps_map_map_redraw_idle(map);
                 return FALSE;
+            }
         }
     }
 
@@ -1494,6 +1511,11 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
      * for now it's easier just to disable redrawing the map while dragging */
     if (priv->is_dragging)
         return FALSE;
+
+    if (priv->idle_map_redraw != 0) {
+        g_source_remove (priv->idle_map_redraw);
+        priv->idle_map_redraw = 0;
+    }
 
     /* paint to the backing surface */
     cr = cairo_create (priv->pixmap);
@@ -1538,13 +1560,34 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
     return FALSE;
 }
 
+static gboolean
+osm_gps_map_map_redraw_idle_cb (gpointer data)
+{
+    OsmGpsMap *map = OSM_GPS_MAP (data);
+    OsmGpsMapPrivate *priv = map->priv;
+    GSList *list;
+
+    priv->idle_map_redraw = 0;
+    if (priv->pixmap && !priv->is_dragging) {
+        for (list = priv->layers; list != NULL; list = list->next) {
+            if (osm_gps_map_layer_busy (list->data)) {
+                if (priv->idle_map_redraw == 0)
+                    priv->idle_map_redraw = g_timeout_add_full (G_PRIORITY_DEFAULT_IDLE, 50,
+                                                               osm_gps_map_map_redraw_idle_cb, map, NULL);
+                return FALSE;
+            }
+        }
+    }
+    return osm_gps_map_map_redraw (map);
+}
+
 void
 osm_gps_map_map_redraw_idle (OsmGpsMap *map)
 {
     OsmGpsMapPrivate *priv = map->priv;
 
     if (priv->idle_map_redraw == 0)
-        priv->idle_map_redraw = g_idle_add ((GSourceFunc)osm_gps_map_map_redraw, map);
+        priv->idle_map_redraw = g_idle_add (osm_gps_map_map_redraw_idle_cb, map);
 }
 
 /* call this to update center_rlat and center_rlon after
@@ -1774,14 +1817,21 @@ osm_gps_map_setup(OsmGpsMap *map)
 
    /* user can specify a map source ID, or a repo URI as the map source */
     uri = osm_gps_map_source_get_repo_uri(OSM_GPS_MAP_SOURCE_NULL);
-    if ( (priv->map_source == 0) || (strcmp(priv->repo_uri, uri) == 0) ) {
+    if ( priv->repo_uri == NULL ||
+         (g_strcmp0(priv->repo_uri, uri) == 0 &&
+          (priv->map_source == OSM_GPS_MAP_SOURCE_NULL ||
+           !priv->is_constructed)) ) {
         g_debug("Using null source");
         priv->map_source = OSM_GPS_MAP_SOURCE_NULL;
+        g_free(priv->repo_uri);
+        priv->repo_uri = g_strdup(uri);
 
+        if (priv->null_tile)
+            g_object_unref(priv->null_tile);
         priv->null_tile = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 256, 256);
         gdk_pixbuf_fill(priv->null_tile, 0xcccccc00);
     }
-    else if (priv->map_source >= 0) {
+    else if (priv->map_source > OSM_GPS_MAP_SOURCE_NULL) {
         /* check if the source given is valid */
         uri = osm_gps_map_source_get_repo_uri(priv->map_source);
         if (uri) {
@@ -1956,12 +2006,9 @@ osm_gps_map_set_property (GObject *object, guint prop_id, const GValue *value, G
                 priv->proxy_uri = g_value_dup_string (value);
                 g_debug("Setting proxy server: %s", priv->proxy_uri);
 
-                GValue val = {0};
-                GUri* uri = g_uri_parse(priv->proxy_uri, SOUP_HTTP_URI_FLAGS, NULL);
-                g_value_init(&val, G_TYPE_URI);
-                g_value_take_boxed(&val, uri);
-                g_object_set_property(G_OBJECT(priv->soup_session),"proxy-resolver",&val);
-
+                GProxyResolver *resolver = g_simple_proxy_resolver_new(priv->proxy_uri, NULL);
+                soup_session_set_proxy_resolver(priv->soup_session, resolver);
+                g_object_unref(resolver);
             } else {
                 g_free(priv->proxy_uri);
                 priv->proxy_uri = NULL;
@@ -1969,18 +2016,17 @@ osm_gps_map_set_property (GObject *object, guint prop_id, const GValue *value, G
             break;
         case PROP_USER_AGENT:
             g_free(priv->user_agent);
-            GValue full_user_agent = G_VALUE_INIT;
-            g_value_init(&full_user_agent, G_TYPE_STRING);
             if ( g_value_get_string(value) ) {
                 priv->user_agent = g_value_dup_string (value);
-                g_value_set_string (&full_user_agent, g_strdup_printf("%s %s",
-                                                                        USER_AGENT,
-                                                                        g_value_get_string(value)));
+                gchar *full_user_agent = g_strdup_printf("%s %s",
+                                                         USER_AGENT,
+                                                         priv->user_agent);
+                soup_session_set_user_agent(priv->soup_session, full_user_agent);
+                g_free(full_user_agent);
             } else {
                 priv->user_agent = NULL;
-                g_value_set_string (&full_user_agent, USER_AGENT);
+                soup_session_set_user_agent(priv->soup_session, USER_AGENT);
             }
-            g_object_set_property(G_OBJECT(priv->soup_session),"user-agent", &full_user_agent);
             break;
         case PROP_TILE_CACHE_DIR:
             if ( g_value_get_string(value) ) {
@@ -2040,7 +2086,14 @@ osm_gps_map_set_property (GObject *object, guint prop_id, const GValue *value, G
         case PROP_MAP_SOURCE: {
             gint old = priv->map_source;
             priv->map_source = g_value_get_int (value);
-            if(old >= OSM_GPS_MAP_SOURCE_NULL &&
+            if (priv->is_constructed &&
+                priv->map_source == OSM_GPS_MAP_SOURCE_NULL) {
+                g_free(priv->repo_uri);
+                priv->repo_uri = g_strdup(
+                    osm_gps_map_source_get_repo_uri(OSM_GPS_MAP_SOURCE_NULL));
+                osm_gps_map_setup(map);
+            }
+            else if(old >= OSM_GPS_MAP_SOURCE_NULL &&
                priv->map_source != old &&
                priv->map_source >= OSM_GPS_MAP_SOURCE_NULL &&
                priv->map_source <= OSM_GPS_MAP_SOURCE_LAST) {
@@ -2228,6 +2281,7 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                 int ctr = 0;
                 int last_x = 0;
                 int last_y = 0;
+                float last_lon = 0;
                 while(points)
                 {
                     //if the mouse has gone down on a point, start dragging it
@@ -2251,10 +2305,17 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                     {
                         int ptx = (last_x+cx)/2.0;
                         int pty = (last_y+cy)/2.0;
+                        if (fabs(point->rlon - last_lon) > M_PI) {
+                            float midpoint_lon = (point->rlon + last_lon) / 2.0f;
+                            midpoint_lon += (midpoint_lon > 0 ||
+                                             (midpoint_lon == 0 && priv->center_rlon < 0)) ? -M_PI : M_PI;
+                            ptx = lon2pixel(priv->map_zoom, midpoint_lon) - priv->map_x +
+                                  EXTRA_BORDER + priv->drag_mouse_dx;
+                        }
                         dist_sqrd = (event->x - ptx) * (event->x-ptx) + (event->y-pty) * (event->y-pty);
                         if(dist_sqrd <= ((DOT_RADIUS + 1) * (DOT_RADIUS + 1)))
                         {
-                            OsmGpsMapPoint newpoint;
+                            OsmGpsMapPoint newpoint = {0};
                             osm_gps_map_convert_screen_to_geographic(map, ptx, pty, &newpoint);
                             osm_gps_map_track_insert_point(track, &newpoint, ctr);
                             osm_gps_map_map_redraw(map);
@@ -2264,6 +2325,7 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
 
                     last_x = cx;
                     last_y = cy;
+                    last_lon = point->rlon;
                     points = points->next;
                     ctr++;
                 }
@@ -2313,7 +2375,7 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                         dist_sqrd = (event->x - ptx) * (event->x-ptx) + (event->y-pty) * (event->y-pty);
                         if(dist_sqrd <= ((DOT_RADIUS + 1) * (DOT_RADIUS + 1)))
                         {
-                            OsmGpsMapPoint newpoint;
+                            OsmGpsMapPoint newpoint = {0};
                             osm_gps_map_convert_screen_to_geographic(map, ptx, pty, &newpoint);
                             osm_gps_map_track_insert_point(track, &newpoint, ctr);
                             osm_gps_map_map_redraw(map);
@@ -2336,7 +2398,7 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                 float dist_sqrd = (event->x - ptx) * (event->x-ptx) + (event->y-pty) * (event->y-pty);
                 if(dist_sqrd <= ((DOT_RADIUS + 1) * (DOT_RADIUS + 1)))
                 {
-                    OsmGpsMapPoint newpoint;
+                    OsmGpsMapPoint newpoint = {0};
                     osm_gps_map_convert_screen_to_geographic(map, ptx, pty, &newpoint);
                     osm_gps_map_track_insert_point(track, &newpoint, ctr);
                     osm_gps_map_map_redraw(map);
