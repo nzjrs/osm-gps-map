@@ -144,7 +144,6 @@
 
 #define ENABLE_DEBUG                (0)
 #define EXTRA_BORDER                (0)
-#define DRAG_REDRAW_THRESHOLD       (TILESIZE / 4)
 #define OSM_GPS_MAP_SCROLL_STEP     (10)
 #define USER_AGENT                  "libosmgpsmap/" VERSION
 #define DOWNLOAD_RETRIES            3
@@ -178,6 +177,7 @@ struct _OsmGpsMapPrivate
     guint redraw_cycle;
     /* ID of the idle redraw operation */
     guint idle_map_redraw;
+    guint redraw_retry_delay;
 
     //how we download tiles
     SoupSession *soup_session;
@@ -233,6 +233,7 @@ struct _OsmGpsMapPrivate
     /* Properties for dragging a point with right mouse button. */
     OsmGpsMapPoint* drag_point;
     OsmGpsMapTrack* drag_track;
+    OsmGpsMapPoint drag_point_origin;
 
     /* for customizing the redering of the gps track */
     int ui_gps_point_inner_radius;
@@ -252,11 +253,13 @@ struct _OsmGpsMapPrivate
     /* state flags */
     guint is_disposed : 1;
     guint is_constructed : 1;
+    guint redraw_pending : 1;
     guint is_dragging : 1;
     guint is_button_down : 1;
     guint is_fullscreen : 1;
     guint is_google : 1;
     guint is_dragging_point : 1;
+    guint drag_point_dirty : 1;
 };
 
 typedef struct
@@ -1089,6 +1092,10 @@ osm_gps_map_load_tile (OsmGpsMap *map, cairo_t *cr, int zoom, int x, int y, int 
     } else {
         if (priv->map_auto_download_enabled) {
             osm_gps_map_download_tile(map, zoom, x, y, TRUE);
+            if (priv->is_disposed) {
+                g_free(filename);
+                return;
+            }
         }
 
         /* try to render the tile by scaling cached tiles from other zoom
@@ -1156,6 +1163,8 @@ osm_gps_map_fill_tiles_pixel (OsmGpsMap *map, cairo_t *cr)
                                       priv->map_zoom,
                                       i,j,
                                       offset_xn - EXTRA_BORDER,offset_yn - EXTRA_BORDER);
+                if (priv->is_disposed)
+                    return;
             }
             offset_yn += TILESIZE;
         }
@@ -1464,6 +1473,81 @@ osm_gps_map_purge_cache (OsmGpsMap *map)
    g_hash_table_foreach_remove(priv->tile_cache, osm_gps_map_purge_cache_check, priv);
 }
 
+static gboolean
+osm_gps_map_layers_busy (OsmGpsMap *map)
+{
+    OsmGpsMapPrivate *priv = map->priv;
+    GSList *layers = g_slist_copy (priv->layers);
+    GSList *list;
+    GSList *current;
+    gboolean busy = FALSE;
+
+    for (list = layers; list != NULL; list = list->next)
+        g_object_ref (list->data);
+
+    for (list = layers; list != NULL; list = list->next) {
+        if (!g_slist_find (priv->layers, list->data))
+            continue;
+        busy = osm_gps_map_layer_busy (list->data);
+        if (priv->is_disposed || !gtk_widget_get_mapped (GTK_WIDGET (map)))
+            break;
+        if (busy && g_slist_find (priv->layers, list->data))
+            break;
+        busy = FALSE;
+        for (current = priv->layers; current != NULL; current = current->next) {
+            if (!g_slist_find (layers, current->data)) {
+                busy = TRUE;
+                break;
+            }
+        }
+        if (busy)
+            break;
+    }
+
+    gslist_of_gobjects_free (&layers);
+    return busy;
+}
+
+static gboolean
+osm_gps_map_drag_exposes_tiles (OsmGpsMap *map)
+{
+    OsmGpsMapPrivate *priv = map->priv;
+    GtkAllocation allocation;
+    int tile_x0, tile_y0;
+    int hidden_left, hidden_top;
+    int hidden_right, hidden_bottom;
+
+    if (priv->drag_mouse_dx == 0 && priv->drag_mouse_dy == 0)
+        return FALSE;
+
+    gtk_widget_get_allocation (GTK_WIDGET (map), &allocation);
+
+    tile_x0 = priv->map_x / TILESIZE;
+    tile_y0 = priv->map_y / TILESIZE;
+    if (priv->map_x < 0 && (priv->map_x % TILESIZE) != 0)
+        tile_x0--;
+    if (priv->map_y < 0 && (priv->map_y % TILESIZE) != 0)
+        tile_y0--;
+
+    hidden_left = priv->map_x - tile_x0 * TILESIZE;
+    hidden_top = priv->map_y - tile_y0 * TILESIZE;
+    hidden_right = (TILESIZE -
+        (allocation.width + hidden_left) % TILESIZE) % TILESIZE;
+    hidden_bottom = (TILESIZE -
+        (allocation.height + hidden_top) % TILESIZE) % TILESIZE;
+
+    if (priv->drag_mouse_dx > 0 && priv->drag_mouse_dx > hidden_left)
+        return TRUE;
+    if (priv->drag_mouse_dx < 0 && priv->drag_mouse_dx < -hidden_right)
+        return TRUE;
+    if (priv->drag_mouse_dy > 0 && priv->drag_mouse_dy > hidden_top)
+        return TRUE;
+    if (priv->drag_mouse_dy < 0 && priv->drag_mouse_dy < -hidden_bottom)
+        return TRUE;
+
+    return FALSE;
+}
+
 gboolean
 osm_gps_map_map_redraw (OsmGpsMap *map)
 {
@@ -1472,35 +1556,42 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
     OsmGpsMapPrivate *priv = map->priv;
     GtkWidget *widget = GTK_WIDGET(map);
 
-    priv->idle_map_redraw = 0;
-
     /* dont't redraw if we have not been shown yet */
-    if (!priv->pixmap)
+    if (priv->is_disposed || !priv->pixmap)
         return FALSE;
+
+    g_object_ref (map);
 
     /* don't redraw the entire map while the OSD is doing */
     /* some animation or the like. This is to keep the animation */
     /* fluid */
-    if (priv->layers) {
-        GSList *list;
-        for(list = priv->layers; list != NULL; list = list->next) {
-            OsmGpsMapLayer *layer = list->data;
-            if (osm_gps_map_layer_busy(layer))
-                return FALSE;
+    {
+        gboolean busy = osm_gps_map_layers_busy (map);
+        if (priv->is_disposed) {
+            g_object_unref (map);
+            return FALSE;
+        }
+        if (!gtk_widget_get_mapped (widget)) {
+            priv->redraw_pending = TRUE;
+            g_object_unref (map);
+            return FALSE;
+        }
+        if (busy) {
+            osm_gps_map_map_redraw_idle (map);
+            g_object_unref (map);
+            return FALSE;
         }
     }
+    priv->redraw_retry_delay = 0;
 
     /* Fold any pending drag offset into the map origin before painting. The
      * draw handler offsets priv->pixmap by this offset during a drag;
      * re-anchoring here keeps the pending offset small and lets the redraw
      * load newly exposed tiles while the button is still held down. */
-    if (priv->is_dragging)
+    if (priv->is_dragging && osm_gps_map_drag_exposes_tiles (map))
     {
         int dx = priv->drag_mouse_dx;
         int dy = priv->drag_mouse_dy;
-
-        if (priv->is_disposed)
-            return FALSE;
 
         priv->map_x -= dx;
         priv->map_y -= dy;
@@ -1512,23 +1603,27 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
         priv->drag_mouse_dy = 0;
 
         if (dx || dy) {
-            gpointer alive = map;
-            g_object_add_weak_pointer(G_OBJECT(map), &alive);
             center_coord_update(map);
-            if (!alive)
+            if (priv->is_disposed) {
+                g_object_unref (map);
                 return FALSE;
-            g_object_remove_weak_pointer(G_OBJECT(map), &alive);
-            if (priv->is_disposed)
+            }
+            if (!gtk_widget_get_mapped (widget)) {
+                priv->redraw_pending = TRUE;
+                g_object_unref (map);
                 return FALSE;
+            }
         }
     }
 
+    if (priv->idle_map_redraw != 0) {
+        g_source_remove (priv->idle_map_redraw);
+        priv->idle_map_redraw = 0;
+    }
+    priv->redraw_pending = FALSE;
+
     /* paint to the backing surface */
     cr = cairo_create (priv->pixmap);
-
-    /* undo any offset left over from a release without an idle redraw */
-    priv->drag_mouse_dx = 0;
-    priv->drag_mouse_dy = 0;
 
     priv->redraw_cycle++;
 
@@ -1538,6 +1633,11 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
     draw_white_rectangle(cr, 0, 0, w + EXTRA_BORDER * 2, h + EXTRA_BORDER * 2);
 
     osm_gps_map_fill_tiles_pixel(map, cr);
+    if (priv->is_disposed) {
+        cairo_destroy (cr);
+        g_object_unref (map);
+        return FALSE;
+    }
 
     osm_gps_map_print_tracks(map, cr);
     osm_gps_map_print_polygons(map, cr);
@@ -1548,13 +1648,51 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
         OsmGpsMapClass *klass = OSM_GPS_MAP_GET_CLASS(map);
         if (klass->draw_gps_point)
             klass->draw_gps_point (map, cr);
+        if (priv->is_disposed) {
+            cairo_destroy (cr);
+            g_object_unref (map);
+            return FALSE;
+        }
+        if (!gtk_widget_get_mapped (widget)) {
+            priv->redraw_pending = TRUE;
+            cairo_destroy (cr);
+            g_object_unref (map);
+            return FALSE;
+        }
     }
 
     if (priv->layers) {
+        GSList *layers = g_slist_copy (priv->layers);
         GSList *list;
-        for(list = priv->layers; list != NULL; list = list->next) {
-            OsmGpsMapLayer *layer = list->data;
-            osm_gps_map_layer_render (layer, map);
+
+        for (list = layers; list != NULL; list = list->next)
+            g_object_ref (list->data);
+        for (list = layers; list != NULL; list = list->next) {
+            if (!g_slist_find (priv->layers, list->data))
+                continue;
+            osm_gps_map_layer_render (list->data, map);
+            if (priv->is_disposed || !gtk_widget_get_mapped (widget))
+                break;
+        }
+        if (!priv->is_disposed) {
+            for (list = priv->layers; list != NULL; list = list->next) {
+                if (!g_slist_find (layers, list->data)) {
+                    osm_gps_map_map_redraw_idle (map);
+                    break;
+                }
+            }
+        }
+        gslist_of_gobjects_free (&layers);
+        if (priv->is_disposed) {
+            cairo_destroy (cr);
+            g_object_unref (map);
+            return FALSE;
+        }
+        if (!gtk_widget_get_mapped (widget)) {
+            priv->redraw_pending = TRUE;
+            cairo_destroy (cr);
+            g_object_unref (map);
+            return FALSE;
         }
     }
 
@@ -1562,8 +1700,58 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
     gtk_widget_queue_draw (GTK_WIDGET (map));
 
     cairo_destroy (cr);
+    g_object_unref (map);
 
     return FALSE;
+}
+
+static gboolean
+osm_gps_map_map_redraw_idle_cb (gpointer data)
+{
+    OsmGpsMap *map = OSM_GPS_MAP (data);
+    OsmGpsMapPrivate *priv = map->priv;
+    gboolean ret;
+
+    g_object_ref (map);
+
+    priv->idle_map_redraw = 0;
+    if (priv->is_disposed) {
+        g_object_unref (map);
+        return FALSE;
+    }
+    if (!gtk_widget_get_mapped (GTK_WIDGET (map))) {
+        priv->redraw_pending = TRUE;
+        g_object_unref (map);
+        return FALSE;
+    }
+
+    priv->redraw_pending = FALSE;
+    if (priv->pixmap) {
+        gboolean busy = osm_gps_map_layers_busy (map);
+        if (priv->is_disposed) {
+            g_object_unref (map);
+            return FALSE;
+        }
+        if (!gtk_widget_get_mapped (GTK_WIDGET (map))) {
+            priv->redraw_pending = TRUE;
+            g_object_unref (map);
+            return FALSE;
+        }
+        if (busy) {
+            if (priv->idle_map_redraw == 0) {
+                priv->redraw_retry_delay = priv->redraw_retry_delay
+                    ? MIN (priv->redraw_retry_delay * 2, 1000) : 50;
+                priv->idle_map_redraw = g_timeout_add_full (G_PRIORITY_DEFAULT_IDLE,
+                                                           priv->redraw_retry_delay,
+                                                           osm_gps_map_map_redraw_idle_cb, map, NULL);
+            }
+            g_object_unref (map);
+            return FALSE;
+        }
+    }
+    ret = osm_gps_map_map_redraw (map);
+    g_object_unref (map);
+    return ret;
 }
 
 void
@@ -1571,8 +1759,106 @@ osm_gps_map_map_redraw_idle (OsmGpsMap *map)
 {
     OsmGpsMapPrivate *priv = map->priv;
 
-    if (priv->idle_map_redraw == 0)
-        priv->idle_map_redraw = g_idle_add ((GSourceFunc)osm_gps_map_map_redraw, map);
+    if (!priv->is_disposed && priv->idle_map_redraw == 0)
+        priv->idle_map_redraw = g_idle_add (osm_gps_map_map_redraw_idle_cb, map);
+}
+
+static gboolean
+osm_gps_map_drag_point_is_live (OsmGpsMap *map)
+{
+    OsmGpsMapPrivate *priv = map->priv;
+    GSList *item;
+    gboolean found = FALSE;
+
+    if (priv->is_disposed || priv->drag_track == NULL || priv->drag_point == NULL)
+        return FALSE;
+
+    if (g_slist_find (priv->tracks, priv->drag_track))
+        found = TRUE;
+    else
+    {
+        for (item = priv->polygons; item != NULL; item = item->next)
+        {
+            OsmGpsMapPolygon *poly = item->data;
+            if (osm_gps_map_polygon_get_track (poly) == priv->drag_track)
+            {
+                found = TRUE;
+                break;
+            }
+        }
+    }
+
+    if (!found)
+        return FALSE;
+
+    return g_slist_find (osm_gps_map_track_get_points (priv->drag_track),
+                         priv->drag_point) != NULL;
+}
+
+static void
+osm_gps_map_cancel_point_drag (OsmGpsMap *map)
+{
+    OsmGpsMapPrivate *priv = map->priv;
+
+    if (!priv->is_dragging_point)
+        return;
+
+    if (priv->drag_point_dirty && osm_gps_map_drag_point_is_live (map))
+    {
+        priv->drag_point->rlat = priv->drag_point_origin.rlat;
+        priv->drag_point->rlon = priv->drag_point_origin.rlon;
+        priv->redraw_pending = TRUE;
+        osm_gps_map_map_redraw_idle (map);
+    }
+
+    priv->is_dragging_point = FALSE;
+    priv->drag_point = NULL;
+    priv->drag_track = NULL;
+    priv->drag_point_dirty = FALSE;
+}
+
+static void
+osm_gps_map_widget_map (GtkWidget *widget)
+{
+    OsmGpsMap *map = OSM_GPS_MAP (widget);
+
+    GTK_WIDGET_CLASS (osm_gps_map_parent_class)->map (widget);
+    if (map->priv->redraw_pending)
+        osm_gps_map_map_redraw_idle (map);
+}
+
+static void
+osm_gps_map_widget_unmap (GtkWidget *widget)
+{
+    OsmGpsMapPrivate *priv = OSM_GPS_MAP (widget)->priv;
+    gboolean had_drag;
+
+    had_drag = priv->is_button_down || priv->is_dragging ||
+        priv->is_dragging_point || priv->drag_mouse_dx ||
+        priv->drag_mouse_dy || priv->drag_point || priv->drag_track ||
+        priv->drag_counter >= 0;
+    osm_gps_map_cancel_point_drag (OSM_GPS_MAP (widget));
+    if (priv->idle_map_redraw != 0) {
+        g_source_remove (priv->idle_map_redraw);
+        priv->idle_map_redraw = 0;
+        priv->redraw_pending = TRUE;
+    }
+    if (priv->drag_expose_source != 0) {
+        g_source_remove (priv->drag_expose_source);
+        priv->drag_expose_source = 0;
+    }
+    priv->is_button_down = FALSE;
+    priv->is_dragging = FALSE;
+    priv->is_dragging_point = FALSE;
+    priv->drag_point = NULL;
+    priv->drag_track = NULL;
+    priv->drag_point_dirty = FALSE;
+    priv->drag_counter = -1;
+    priv->drag_mouse_dx = 0;
+    priv->drag_mouse_dy = 0;
+    if (had_drag)
+        gtk_widget_queue_draw (widget);
+    GTK_WIDGET_CLASS (osm_gps_map_parent_class)->unmap (widget);
 }
 
 /* call this to update center_rlat and center_rlon after
@@ -1910,17 +2196,25 @@ osm_gps_map_dispose (GObject *object)
     gslist_of_gobjects_free(&priv->layers);
     gslist_of_gobjects_free(&priv->tracks);
 
-    if(priv->pixmap)
+    if(priv->pixmap) {
         cairo_surface_destroy (priv->pixmap);
+        priv->pixmap = NULL;
+    }
 
-    if (priv->null_tile)
+    if (priv->null_tile) {
         g_object_unref (priv->null_tile);
+        priv->null_tile = NULL;
+    }
 
-    if (priv->idle_map_redraw != 0)
+    if (priv->idle_map_redraw != 0) {
         g_source_remove (priv->idle_map_redraw);
+        priv->idle_map_redraw = 0;
+    }
 
-    if (priv->drag_expose_source != 0)
+    if (priv->drag_expose_source != 0) {
         g_source_remove (priv->drag_expose_source);
+        priv->drag_expose_source = 0;
+    }
 
     g_free(priv->gps);
 
@@ -2231,6 +2525,26 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
     OsmGpsMap *map = OSM_GPS_MAP(widget);
     OsmGpsMapPrivate *priv = map->priv;
 
+    if (event->button == 1)
+    {
+        osm_gps_map_cancel_point_drag (map);
+        if (priv->drag_expose_source != 0) {
+            g_source_remove (priv->drag_expose_source);
+            priv->drag_expose_source = 0;
+        }
+        if (priv->drag_mouse_dx || priv->drag_mouse_dy)
+            gtk_widget_queue_draw (widget);
+        priv->is_button_down = FALSE;
+        priv->is_dragging = FALSE;
+        priv->is_dragging_point = FALSE;
+        priv->drag_point = NULL;
+        priv->drag_track = NULL;
+        priv->drag_point_dirty = FALSE;
+        priv->drag_counter = -1;
+        priv->drag_mouse_dx = 0;
+        priv->drag_mouse_dy = 0;
+    }
+
     if (priv->layers)
     {
         GSList *list;
@@ -2268,7 +2582,9 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                     {
                         priv->is_button_down = TRUE;
                         priv->drag_point = point;
+                        priv->drag_point_origin = *point;
                         priv->drag_track = track;
+                        priv->drag_point_dirty = FALSE;
                         priv->is_dragging_point = TRUE;
                         osm_gps_map_map_redraw(map);
                         return FALSE;
@@ -2327,7 +2643,9 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                     {
                         priv->is_button_down = TRUE;
                         priv->drag_point = point;
+                        priv->drag_point_origin = *point;
                         priv->drag_track = track;
+                        priv->drag_point_dirty = FALSE;
                         priv->is_dragging_point = TRUE;
                         osm_gps_map_map_redraw(map);
                         return FALSE;
@@ -2433,9 +2751,25 @@ osm_gps_map_button_release (GtkWidget *widget, GdkEventButton *event)
 
     if( priv->is_dragging_point)
     {
+        gboolean live = osm_gps_map_drag_point_is_live (map);
+        OsmGpsMapPoint *point = priv->drag_point;
+        OsmGpsMapTrack *track = priv->drag_track;
+
         priv->is_dragging_point = FALSE;
-        osm_gps_map_convert_screen_to_geographic(map, event->x, event->y, priv->drag_point);
-        g_signal_emit_by_name(priv->drag_track, "point-changed");
+        priv->drag_point = NULL;
+        priv->drag_track = NULL;
+        priv->drag_point_dirty = FALSE;
+        priv->drag_counter = -1;
+        priv->is_button_down = FALSE;
+
+        if (live)
+        {
+            osm_gps_map_convert_screen_to_geographic(map, event->x, event->y, point);
+            g_object_ref (track);
+            g_signal_emit_by_name(track, "point-changed");
+            g_object_unref (track);
+        }
+        return FALSE;
     }
 
     priv->drag_counter = -1;
@@ -2464,13 +2798,6 @@ osm_gps_map_motion_notify (GtkWidget *widget, GdkEventMotion  *event)
     if(!priv->is_button_down)
         return FALSE;
 
-    if(priv->is_dragging_point)
-    {
-        osm_gps_map_convert_screen_to_geographic(map, event->x, event->y, priv->drag_point);
-        osm_gps_map_map_redraw_idle(map);
-        return FALSE;
-    }
-
     if (event->is_hint)
     {
         // gdk_window_get_pointer (event->window, &x, &y, &state);
@@ -2493,14 +2820,34 @@ osm_gps_map_motion_notify (GtkWidget *widget, GdkEventMotion  *event)
 
     // are we being dragged
     if (!(state & GDK_BUTTON1_MASK)) {
+        osm_gps_map_cancel_point_drag (map);
         priv->is_button_down = FALSE;
         priv->is_dragging = FALSE;
+        priv->is_dragging_point = FALSE;
+        priv->drag_point = NULL;
+        priv->drag_track = NULL;
+        priv->drag_point_dirty = FALSE;
         priv->drag_counter = -1;
         if (priv->drag_mouse_dx || priv->drag_mouse_dy) {
             priv->drag_mouse_dx = 0;
             priv->drag_mouse_dy = 0;
             gtk_widget_queue_draw(widget);
         }
+        return FALSE;
+    }
+
+    if(priv->is_dragging_point)
+    {
+        if (!osm_gps_map_drag_point_is_live (map)) {
+            priv->is_dragging_point = FALSE;
+            priv->drag_point = NULL;
+            priv->drag_track = NULL;
+            priv->drag_point_dirty = FALSE;
+            return FALSE;
+        }
+        osm_gps_map_convert_screen_to_geographic(map, event->x, event->y, priv->drag_point);
+        priv->drag_point_dirty = TRUE;
+        osm_gps_map_map_redraw_idle(map);
         return FALSE;
     }
 
@@ -2527,8 +2874,7 @@ osm_gps_map_motion_notify (GtkWidget *widget, GdkEventMotion  *event)
     /* Keep the pending offset live and ask for a redraw once the drag has
      * moved far enough to expose new tiles. The redraw folds the accumulated
      * offset into the map origin and re-anchors before painting. */
-    if (abs(priv->drag_mouse_dx) >= DRAG_REDRAW_THRESHOLD ||
-        abs(priv->drag_mouse_dy) >= DRAG_REDRAW_THRESHOLD)
+    if (osm_gps_map_drag_exposes_tiles (map))
         osm_gps_map_map_redraw_idle(map);
 
     /* instead of redrawing directly just add an idle function */
@@ -2624,6 +2970,8 @@ osm_gps_map_class_init (OsmGpsMapClass *klass)
     object_class->get_property = osm_gps_map_get_property;
 
     widget_class = GTK_WIDGET_CLASS (klass);
+    widget_class->map = osm_gps_map_widget_map;
+    widget_class->unmap = osm_gps_map_widget_unmap;
     widget_class->draw = osm_gps_map_draw;
     widget_class->configure_event = osm_gps_map_configure;
     widget_class->button_press_event = osm_gps_map_button_press;
