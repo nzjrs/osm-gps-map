@@ -2844,5 +2844,45 @@ class TestOsmGpsMap(unittest.TestCase):
 		self.assertEqual(len(requests), count)
 		self.assertEqual(osm.get_property("tiles-queued"), 0)
 
+	def test_track_and_polygon_signals_disconnect_on_remove_and_dispose(self):
+		import gc
+		pt = OsmGpsMap.MapPoint.new_degrees(10.0, 20.0)
+		point_added_id = GObject.signal_lookup("point-added", OsmGpsMap.MapTrack.__gtype__)
+		notify_id = GObject.signal_lookup("notify", OsmGpsMap.MapTrack.__gtype__)
+
+		osm = OsmGpsMap.Map(repo_uri="none://", tile_cache="none://", auto_download=False)
+		track = OsmGpsMap.MapTrack()
+		poly = OsmGpsMap.MapPolygon.new()
+		poly_track = poly.get_track()
+		old_gps = osm.gps_get_track()
+
+		osm.track_add(track)
+		osm.polygon_add(poly)
+		self.assertTrue(GObject.signal_has_handler_pending(track, point_added_id, 0, True))
+		self.assertTrue(GObject.signal_has_handler_pending(poly_track, point_added_id, 0, True))
+		self.assertTrue(GObject.signal_has_handler_pending(old_gps, point_added_id, 0, True))
+
+		self.assertTrue(osm.track_remove(track))
+		self.assertTrue(osm.polygon_remove(poly))
+		osm.gps_clear()
+		self.assertFalse(GObject.signal_has_handler_pending(track, point_added_id, 0, True))
+		self.assertFalse(GObject.signal_has_handler_pending(track, notify_id, 0, True))
+		self.assertFalse(GObject.signal_has_handler_pending(poly_track, point_added_id, 0, True))
+		self.assertFalse(GObject.signal_has_handler_pending(poly_track, notify_id, 0, True))
+		self.assertFalse(GObject.signal_has_handler_pending(old_gps, point_added_id, 0, True))
+
+		osm.track_add(track)
+		osm.polygon_add(poly)
+		cur_gps = osm.gps_get_track()
+		osm.destroy()
+		del osm
+		gc.collect()
+
+		for obj in (track, poly_track, cur_gps):
+			self.assertFalse(GObject.signal_has_handler_pending(obj, point_added_id, 0, True))
+			self.assertFalse(GObject.signal_has_handler_pending(obj, notify_id, 0, True))
+			obj.add_point(pt)
+			obj.set_property("visible", False)
+
 if __name__ == "__main__":
 	unittest.main()
