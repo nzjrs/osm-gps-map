@@ -252,6 +252,7 @@ from in the box below. Special metacharacters may be included in this url
         if uri and format:
             if self.osm:
                 self.vbox.remove(self.osm)
+                self.osm.destroy()
             try:
                 osm = osmgpsmap.Map(
                     repo_uri=uri, image_format=format, user_agent="mapviewer.py"

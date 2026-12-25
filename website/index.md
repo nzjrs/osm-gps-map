@@ -70,8 +70,8 @@ sudo apt install libosmgpsmap-1.0-dev
 To build from source on Debian or Ubuntu you will need:
 
 ```
-sudo apt install build-essential autoconf automake libtool \
-  libgtk-3-dev libsoup-3.0-dev libgirepository1.0-dev
+sudo apt install build-essential autoconf autoconf-archive automake libtool \
+  gtk-doc-tools libgtk-3-dev libsoup-3.0-dev libgirepository1.0-dev
 ```
 
 Then:
@@ -86,7 +86,7 @@ Then:
 <p>Changes in {{ site.data.releases.latest.tag }} ({{ site.data.releases.latest.date }})</p>
 <ul>
 {% for item in site.data.releases.latest.changes %}
-  <li>{{ item }}</li>
+  <li>{{ item | escape }}</li>
 {% endfor %}
 </ul>
 {% endif %}
