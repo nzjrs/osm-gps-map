@@ -31,6 +31,9 @@
 #define MAX_ZOOM 20
 #define MIN_ZOOM 0
 
+/* Maximum latitude of the Web Mercator projection (85.0511287798066 deg), radians */
+#define MAX_LAT 1.4844222297453324
+
 #define MAX_TILE_ZOOM_OFFSET 10
 #define MIN_TILE_ZOOM_OFFSET 0
 
