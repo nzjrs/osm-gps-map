@@ -3026,5 +3026,127 @@ class TestOsmGpsMap(unittest.TestCase):
 					Gtk.main_iteration_do(False)
 				self.assertEqual(changed, [])
 
+	def test_point_drag_emits_point_changed_with_index(self):
+		osm = OsmGpsMap.Map(repo_uri="none://", tile_cache="none://",
+				    auto_download=False)
+		track = OsmGpsMap.MapTrack()
+		track.set_property("editable", True)
+		track.add_point(OsmGpsMap.MapPoint.new_degrees(-5.0, -5.0))
+		track.add_point(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+		emitted = []
+		track.connect("point-changed", lambda _t, idx: emitted.append(idx))
+		osm.track_add(track)
+		pixbuf = self._render_offscreen(
+			osm, 400, 300,
+			setup=lambda: osm.set_center_and_zoom(0.0, 0.0, 3))
+		self.assertIsNotNone(pixbuf)
+		x, y = osm.convert_geographic_to_screen(
+			OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+
+		press = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
+		press.button.button = 1
+		press.button.x = x
+		press.button.y = y
+		press.button.window = osm.get_window()
+		osm.emit("button-press-event", press)
+
+		release = Gdk.Event.new(Gdk.EventType.BUTTON_RELEASE)
+		release.button.button = 1
+		release.button.x = x + 15
+		release.button.y = y + 10
+		release.button.window = osm.get_window()
+		osm.emit("button-release-event", release)
+		while Gtk.events_pending():
+			Gtk.main_iteration_do(False)
+		self.assertEqual(emitted, [1])
+
+	def test_destroy_from_auto_center_notify_during_drag_is_safe(self):
+		osm = OsmGpsMap.Map(repo_uri="none://", tile_cache="none://",
+				    auto_download=False, drag_limit=0,
+				    auto_center=True)
+		window = Gtk.OffscreenWindow()
+		self.addCleanup(window.destroy)
+		window.set_default_size(400, 300)
+		window.add(osm)
+		window.show_all()
+		while Gtk.events_pending():
+			Gtk.main_iteration_do(False)
+
+		destroyed = []
+		def on_auto_center(widget, _pspec):
+			if not widget.get_property("auto-center"):
+				destroyed.append(True)
+				window.destroy()
+		osm.connect("notify::auto-center", on_auto_center)
+
+		press = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
+		press.button.button = 1
+		press.button.x = 200
+		press.button.y = 150
+		press.button.window = osm.get_window()
+		osm.emit("button-press-event", press)
+
+		motion = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
+		motion.motion.x = 220
+		motion.motion.y = 150
+		motion.motion.state = Gdk.ModifierType.BUTTON1_MASK
+		motion.motion.window = osm.get_window()
+		osm.emit("motion-notify-event", motion)
+
+		self.assertEqual(destroyed, [True])
+		deadline = GLib.get_monotonic_time() + 100000
+		while GLib.get_monotonic_time() < deadline:
+			Gtk.main_iteration_do(False)
+
+	def test_layer_removes_itself_during_draw_and_button_press(self):
+		class SelfRemovingLayer(GObject.GObject, OsmGpsMap.MapLayer):
+			def __init__(self, mode):
+				GObject.GObject.__init__(self)
+				self.mode = mode
+				self.calls = 0
+
+			def do_render(self, osm):
+				pass
+
+			def do_draw(self, osm, cr):
+				self.calls += 1
+				if self.mode == "draw":
+					osm.layer_remove(self)
+
+			def do_busy(self):
+				return False
+
+			def do_button_press(self, osm, event):
+				self.calls += 1
+				if self.mode == "press":
+					osm.layer_remove(self)
+				return False
+
+		GObject.type_register(SelfRemovingLayer)
+		for mode in ("draw", "press"):
+			with self.subTest(mode=mode):
+				osm = OsmGpsMap.Map(repo_uri="none://", tile_cache="none://",
+						    auto_download=False)
+				first = SelfRemovingLayer(mode)
+				second = SelfRemovingLayer("stay")
+				osm.layer_add(first)
+				osm.layer_add(second)
+				pixbuf = self._render_offscreen(osm, 256, 256)
+				self.assertIsNotNone(pixbuf)
+				if mode == "draw":
+					self.assertEqual(first.calls, 1)
+					self.assertGreaterEqual(second.calls, 1)
+				else:
+					press = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
+					press.button.button = 1
+					press.button.x = 100
+					press.button.y = 100
+					press.button.window = osm.get_window()
+					first_before = first.calls
+					second_before = second.calls
+					osm.emit("button-press-event", press)
+					self.assertEqual(first.calls, first_before + 1)
+					self.assertEqual(second.calls, second_before + 1)
+
 if __name__ == "__main__":
 	unittest.main()
