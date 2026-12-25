@@ -2130,15 +2130,6 @@ on_track_changed (OsmGpsMapTrack *track, GParamSpec *pspec, OsmGpsMap *map)
 }
 
 static void
-disconnect_track_signals (OsmGpsMapTrack *track, OsmGpsMap *map)
-{
-    if (!track)
-        return;
-    g_signal_handlers_disconnect_by_func (track, G_CALLBACK (on_gps_point_added), map);
-    g_signal_handlers_disconnect_by_func (track, G_CALLBACK (on_track_changed), map);
-}
-
-static void
 cancel_point_drag (OsmGpsMapPrivate *priv, OsmGpsMapTrack *track)
 {
     if (!priv->is_dragging_point)
@@ -2149,6 +2140,23 @@ cancel_point_drag (OsmGpsMapPrivate *priv, OsmGpsMapTrack *track)
     priv->drag_point = NULL;
     priv->drag_track = NULL;
     priv->is_button_down = FALSE;
+}
+
+static void
+on_track_point_removed (OsmGpsMapTrack *track, int pos, OsmGpsMap *map)
+{
+    cancel_point_drag (map->priv, track);
+    osm_gps_map_map_redraw_idle (map);
+}
+
+static void
+disconnect_track_signals (OsmGpsMapTrack *track, OsmGpsMap *map)
+{
+    if (!track)
+        return;
+    g_signal_handlers_disconnect_by_func (track, G_CALLBACK (on_gps_point_added), map);
+    g_signal_handlers_disconnect_by_func (track, G_CALLBACK (on_track_changed), map);
+    g_signal_handlers_disconnect_by_func (track, G_CALLBACK (on_track_point_removed), map);
 }
 
 static void
@@ -2172,6 +2180,8 @@ osm_gps_map_init (OsmGpsMap *object)
                             G_CALLBACK(on_gps_point_added), object, 0);
     g_signal_connect_object(priv->gps_track, "notify",
                             G_CALLBACK(on_track_changed), object, 0);
+    g_signal_connect_object(priv->gps_track, "point-removed",
+                            G_CALLBACK(on_track_point_removed), object, 0);
 
     priv->tracks = NULL;
     priv->polygons = NULL;
@@ -4113,6 +4123,8 @@ osm_gps_map_track_add (OsmGpsMap *map, OsmGpsMapTrack *track)
                             G_CALLBACK(on_gps_point_added), map, 0);
     g_signal_connect_object(track, "notify",
                             G_CALLBACK(on_track_changed), map, 0);
+    g_signal_connect_object(track, "point-removed",
+                            G_CALLBACK(on_track_point_removed), map, 0);
 
     priv->tracks = g_slist_append(priv->tracks, track);
     osm_gps_map_map_redraw_idle(map);
@@ -4185,6 +4197,8 @@ osm_gps_map_polygon_add (OsmGpsMap *map, OsmGpsMapPolygon *poly)
                                 G_CALLBACK(on_gps_point_added), map, 0);
         g_signal_connect_object(track, "notify",
                                 G_CALLBACK(on_track_changed), map, 0);
+        g_signal_connect_object(track, "point-removed",
+                                G_CALLBACK(on_track_point_removed), map, 0);
     }
 
     priv->polygons = g_slist_append(priv->polygons, poly);
@@ -4251,6 +4265,8 @@ osm_gps_map_gps_clear (OsmGpsMap *map)
                             G_CALLBACK(on_gps_point_added), map, 0);
     g_signal_connect_object(priv->gps_track, "notify",
                             G_CALLBACK(on_track_changed), map, 0);
+    g_signal_connect_object(priv->gps_track, "point-removed",
+                            G_CALLBACK(on_track_point_removed), map, 0);
     osm_gps_map_map_redraw_idle(map);
 }
 

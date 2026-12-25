@@ -95,9 +95,13 @@ osm_gps_map_polygon_set_property (GObject      *object,
         case PROP_VISIBLE:
             priv->visible = g_value_get_boolean (value);
             break;
-        case PROP_TRACK:
-            priv->track = g_value_get_pointer (value);
-            break;
+        case PROP_TRACK: {
+            OsmGpsMapTrack *track = g_value_get_pointer (value);
+            if (track != priv->track) {
+                g_clear_object (&priv->track);
+                priv->track = track;
+            }
+        } break;
         case PROP_SHADED:
 			priv->shaded = g_value_get_boolean(value);
 			break;
@@ -154,7 +158,7 @@ osm_gps_map_polygon_class_init (OsmGpsMapPolygonClass *klass)
                                      g_param_spec_pointer ("track",
                                                            "track",
                                                            "list of points for the polygon",
-                                                           G_PARAM_READABLE | G_PARAM_WRITABLE | G_PARAM_CONSTRUCT));
+                                                           G_PARAM_READABLE | G_PARAM_WRITABLE));
 
 
     g_object_class_install_property (object_class,
@@ -209,7 +213,7 @@ osm_gps_map_polygon_get_track(OsmGpsMapPolygon* poly)
 OsmGpsMapPolygon *
 osm_gps_map_polygon_new (void)
 {
-    return g_object_new (OSM_TYPE_GPS_MAP_POLYGON, "track", osm_gps_map_track_new(), NULL);
+    return g_object_new (OSM_TYPE_GPS_MAP_POLYGON, NULL);
 }
 
 #ifdef __cplusplus

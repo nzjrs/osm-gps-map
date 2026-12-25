@@ -302,10 +302,23 @@ osm_gps_map_track_add_point (OsmGpsMapTrack *track, const OsmGpsMapPoint *point)
 void
 osm_gps_map_track_remove_point(OsmGpsMapTrack* track, int pos)
 {
-    OsmGpsMapTrackPrivate *priv = track->priv;
-    gpointer pgl = g_slist_nth_data(priv->track, pos);
-    priv->track = g_slist_remove(priv->track, pgl);
-    g_signal_emit(track, signals[POINT_REMOVED], 0, pos);
+    OsmGpsMapTrackPrivate *priv;
+    GSList *link;
+    OsmGpsMapPoint *pgl;
+
+    g_return_if_fail (OSM_GPS_MAP_IS_TRACK (track));
+    if (pos < 0)
+        return;
+
+    priv = track->priv;
+    link = g_slist_nth (priv->track, pos);
+    if (!link)
+        return;
+
+    pgl = link->data;
+    priv->track = g_slist_delete_link (priv->track, link);
+    g_signal_emit (track, signals[POINT_REMOVED], 0, pos);
+    g_boxed_free (OSM_TYPE_GPS_MAP_POINT, pgl);
 }
 
 int osm_gps_map_track_n_points(OsmGpsMapTrack* track)
