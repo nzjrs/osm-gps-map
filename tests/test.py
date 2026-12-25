@@ -3148,5 +3148,60 @@ class TestOsmGpsMap(unittest.TestCase):
 					self.assertEqual(first.calls, first_before + 1)
 					self.assertEqual(second.calls, second_before + 1)
 
+	def test_polygon_default_and_new_own_single_track(self):
+		for poly in (OsmGpsMap.MapPolygon(), OsmGpsMap.MapPolygon.new()):
+			track = poly.get_track()
+			self.assertIsNotNone(track)
+			self.assertEqual(track.n_points(), 0)
+
+	def test_remove_point_during_drag_cancels_point_drag(self):
+		osm = OsmGpsMap.Map(repo_uri="none://", tile_cache="none://",
+				    auto_download=False)
+		track = OsmGpsMap.MapTrack()
+		track.set_property("editable", True)
+		track.add_point(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+		changed = []
+		removed = []
+		track.connect("point-changed", lambda _t, idx: changed.append(idx))
+		track.connect("point-removed", lambda _t, pos: removed.append(pos))
+		osm.track_add(track)
+		pixbuf = self._render_offscreen(
+			osm, 400, 300,
+			setup=lambda: osm.set_center_and_zoom(0.0, 0.0, 3))
+		self.assertIsNotNone(pixbuf)
+		x, y = osm.convert_geographic_to_screen(
+			OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+
+		press = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
+		press.button.button = 1
+		press.button.x = x
+		press.button.y = y
+		press.button.window = osm.get_window()
+		osm.emit("button-press-event", press)
+
+		track.remove_point(-1)
+		track.remove_point(5)
+		self.assertEqual(removed, [])
+		track.remove_point(0)
+		self.assertEqual(removed, [0])
+		self.assertEqual(track.n_points(), 0)
+
+		motion = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
+		motion.motion.x = x + 20
+		motion.motion.y = y + 20
+		motion.motion.state = Gdk.ModifierType.BUTTON1_MASK
+		motion.motion.window = osm.get_window()
+		osm.emit("motion-notify-event", motion)
+
+		release = Gdk.Event.new(Gdk.EventType.BUTTON_RELEASE)
+		release.button.button = 1
+		release.button.x = x + 20
+		release.button.y = y + 20
+		release.button.window = osm.get_window()
+		osm.emit("button-release-event", release)
+		while Gtk.events_pending():
+			Gtk.main_iteration_do(False)
+		self.assertEqual(changed, [])
+
 if __name__ == "__main__":
 	unittest.main()
