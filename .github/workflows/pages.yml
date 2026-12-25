@@ -1,21 +1,9 @@
 name: Pages
 
-# Tag push publishes gtk-doc + Jekyll; prerelease tags (containing '-', e.g.
-# *-rc*) are skipped so they never overwrite live gtk-doc. A GitHub Release
-# (published/edited) also rebuilds so Download / News update immediately;
-# the Release list itself is fetched from the API, so release events only
-# refresh the landing page.
 on:
   push:
     branches:
       - master
-    tags:
-      - "*"
-      - "!*-*"
-  release:
-    types:
-      - published
-      - edited
   workflow_dispatch:
 
 permissions:
@@ -29,12 +17,8 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref_type == 'branch'
     runs-on: ubuntu-latest
-    # Skip prerelease/RC releases (flag or hyphenated tag) so they never overwrite live gtk-doc.
-    if: >-
-      github.event_name != 'release' ||
-      (github.event.release.prerelease == false &&
-       !contains(github.event.release.tag_name, '-'))
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -97,6 +81,7 @@ jobs:
           path: website/_site
 
   deploy:
+    if: github.ref_type == 'branch'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
