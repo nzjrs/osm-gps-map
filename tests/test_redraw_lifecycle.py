@@ -8,7 +8,7 @@ import gi
 gi.require_version('OsmGpsMap', '1.0')
 gi.require_foreign('cairo')
 
-from gi.repository import OsmGpsMap, GLib, GObject, Gtk
+from gi.repository import OsmGpsMap, GLib, GObject, Gtk, Gdk
 
 class TestRedrawLifecycle(unittest.TestCase):
 	def _run_subprocess(self, mode, result):
@@ -552,6 +552,12 @@ window.destroy()
 		while layer.renders == 0 and GLib.get_monotonic_time() < deadline:
 			GLib.MainContext.default().iteration(False)
 		self.assertGreater(layer.renders, 0)
+		done = []
+		GLib.idle_add(done.append, True)
+		deadline = GLib.get_monotonic_time() + 1000000
+		while not done and GLib.get_monotonic_time() < deadline:
+			GLib.MainContext.default().iteration(False)
+		self.assertTrue(done)
 		base = layer.renders
 		layer.armed = True
 		osm.map_redraw()
@@ -570,7 +576,138 @@ window.destroy()
 		self.assertTrue(done)
 		self.assertEqual(layer.renders, base + 1)
 
+	def _hidden_redraw(self, trigger):
+		class HiddenRedrawLayer(GObject.GObject, OsmGpsMap.MapLayer):
+			def __init__(self):
+				GObject.GObject.__init__(self)
+				self.renders = 0
 
+			def do_render(self, osm):
+				self.renders += 1
+
+			def do_draw(self, osm, cr):
+				pass
+
+			def do_busy(self):
+				return False
+
+			def do_button_press(self, osm, event):
+				return False
+
+		GObject.type_register(HiddenRedrawLayer)
+		osm = OsmGpsMap.Map(map_source=OsmGpsMap.MapSource_t.NULL,
+				     repo_uri="none://", tile_cache="none://",
+				     auto_download=False)
+		layer = HiddenRedrawLayer()
+		osm.layer_add(layer)
+		window = Gtk.OffscreenWindow()
+		self.addCleanup(window.destroy)
+		window.set_default_size(400, 300)
+		window.add(osm)
+		window.show_all()
+		deadline = GLib.get_monotonic_time() + 1000000
+		while layer.renders == 0 and GLib.get_monotonic_time() < deadline:
+			GLib.MainContext.default().iteration(False)
+		self.assertGreater(layer.renders, 0)
+		done = []
+		GLib.idle_add(done.append, True)
+		deadline = GLib.get_monotonic_time() + 1000000
+		while not done and GLib.get_monotonic_time() < deadline:
+			GLib.MainContext.default().iteration(False)
+		self.assertTrue(done)
+		window.hide()
+		deadline = GLib.get_monotonic_time() + 1000000
+		while osm.get_mapped() and GLib.get_monotonic_time() < deadline:
+			GLib.MainContext.default().iteration(False)
+		self.assertFalse(osm.get_mapped())
+		base = layer.renders
+		if trigger == "direct":
+			osm.map_redraw()
+		else:
+			osm.map_redraw_idle()
+			done = []
+			GLib.idle_add(done.append, True)
+			deadline = GLib.get_monotonic_time() + 1000000
+			while not done and GLib.get_monotonic_time() < deadline:
+				GLib.MainContext.default().iteration(False)
+			self.assertTrue(done)
+		self.assertFalse(osm.get_mapped())
+		self.assertEqual(layer.renders, base + 1)
+		window.show_all()
+		deadline = GLib.get_monotonic_time() + 1000000
+		while not osm.get_mapped() and GLib.get_monotonic_time() < deadline:
+			GLib.MainContext.default().iteration(False)
+		self.assertTrue(osm.get_mapped())
+		done = []
+		GLib.idle_add(done.append, True)
+		deadline = GLib.get_monotonic_time() + 1000000
+		while not done and GLib.get_monotonic_time() < deadline:
+			GLib.MainContext.default().iteration(False)
+		self.assertTrue(done)
+		self.assertEqual(layer.renders, base + 1)
+
+	def test_hidden_direct_redraw_renders(self):
+		self._hidden_redraw("direct")
+
+	def test_hidden_idle_redraw_renders(self):
+		self._hidden_redraw("idle")
+
+class TestConfigureDispose(unittest.TestCase):
+	def test_configure_dispose_skips_changed(self):
+		hits = []
+		def hook(ihint, n_values, values):
+			hits.append(1)
+			return True
+		class DisposeLayer(GObject.GObject, OsmGpsMap.MapLayer):
+			def __init__(self):
+				GObject.GObject.__init__(self)
+				self.renders = 0
+				self.dispose = False
+			def do_render(self, osm):
+				self.renders += 1
+				if self.dispose:
+					self.dispose = False
+					osm.run_dispose()
+			def do_draw(self, osm, cr):
+				pass
+			def do_busy(self):
+				return False
+			def do_button_press(self, osm, event):
+				return False
+		GObject.type_register(DisposeLayer)
+		osm = OsmGpsMap.Map(map_source=OsmGpsMap.MapSource_t.NULL,
+				     repo_uri="none://", tile_cache="none://",
+				     auto_download=False)
+		layer = DisposeLayer()
+		osm.layer_add(layer)
+		window = Gtk.OffscreenWindow()
+		self.addCleanup(window.destroy)
+		window.set_default_size(400, 300)
+		window.add(osm)
+		window.show_all()
+		done = []
+		GLib.idle_add(done.append, True)
+		deadline = GLib.get_monotonic_time() + 1000000
+		while not done and GLib.get_monotonic_time() < deadline:
+			GLib.MainContext.default().iteration(False)
+		self.assertTrue(done)
+		self.assertGreater(layer.renders, 0)
+		sid = GObject.signal_lookup("changed", GObject.type_from_name("OsmGpsMap"))
+		self.assertNotEqual(sid, 0)
+		hid = GObject.signal_add_emission_hook(sid, 0, hook)
+		self.addCleanup(GObject.signal_remove_emission_hook, sid, hid)
+		event = Gdk.Event.new(Gdk.EventType.CONFIGURE)
+		event.configure.window = osm.get_window()
+		event.configure.width = osm.get_allocated_width()
+		event.configure.height = osm.get_allocated_height()
+		event.configure.send_event = True
+		hits.clear()
+		osm.emit("configure-event", event)
+		self.assertEqual(len(hits), 1)
+		hits.clear()
+		layer.dispose = True
+		osm.emit("configure-event", event)
+		self.assertEqual(len(hits), 0)
 
 if __name__ == "__main__":
 	unittest.main()

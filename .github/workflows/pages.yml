@@ -1,13 +1,9 @@
 name: Pages
 
-# Tag is enough to publish (gtk-doc + Jekyll). A GitHub Release is
-# required only for the landing-page Download / News list.
 on:
   push:
     branches:
       - master
-    tags:
-      - "*"
   workflow_dispatch:
 
 permissions:
@@ -21,6 +17,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref_type == 'branch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -84,6 +81,7 @@ jobs:
           path: website/_site
 
   deploy:
+    if: github.ref_type == 'branch'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
