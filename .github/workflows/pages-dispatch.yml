@@ -1,0 +1,29 @@
+name: Pages dispatch
+
+on:
+  push:
+    tags:
+      - "*"
+      - "!*-*"
+  release:
+    types:
+      - published
+      - edited
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'release' ||
+      (github.event.release.prerelease == false &&
+       !contains(github.event.release.tag_name, '-'))
+    steps:
+      - name: Dispatch Pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: gh workflow run pages.yml --repo "$REPOSITORY" --ref "$DEFAULT_BRANCH"

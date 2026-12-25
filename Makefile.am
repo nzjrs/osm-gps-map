@@ -24,7 +24,7 @@ gladecatalog_DATA = osmgpsmap.xml
 endif
 
 # tests/test.py and osmgpsmap.xml ship in the tarball even if not installed.
-EXTRA_DIST = tests/test.py osmgpsmap.xml
+EXTRA_DIST = tests/test.py tests/test_redraw_lifecycle.py osmgpsmap.xml
 
 DISTCLEANFILES = gtk-doc.make
 
