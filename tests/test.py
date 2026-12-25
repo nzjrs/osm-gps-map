@@ -2884,5 +2884,39 @@ class TestOsmGpsMap(unittest.TestCase):
 			obj.add_point(pt)
 			obj.set_property("visible", False)
 
+	def test_zoom19_tile_origin_avoids_float_rounding(self):
+		# Regression for #101/#115: map-x=72835327 (mod 256 == 255) at zoom 19
+		# rounds up to 284513 under floorf((float)map_x / 256), leaving a 1px gap
+		# unless integer floor picks tile column 284512.
+		requested_x = set()
+		server = Soup.Server()
+		def serve(_server, message, path, _query):
+			parts = path.strip("/").split("/")
+			if len(parts) == 3 and parts[0] == "19":
+				requested_x.add(int(parts[1]))
+			message.set_status(Soup.Status.NOT_FOUND, None)
+		server.add_handler(None, serve)
+		server.listen_local(0, Soup.ServerListenOptions.IPV4_ONLY)
+		self.addCleanup(server.disconnect)
+		uri = server.get_uris()[0].to_string()
+		osm = OsmGpsMap.Map(user_agent="test/0.1",
+				    repo_uri=uri + "#Z/#X/#Y.png",
+				    tile_cache="none://",
+				    max_zoom=19)
+		window = Gtk.OffscreenWindow()
+		self.addCleanup(window.destroy)
+		window.set_default_size(400, 600)
+		window.add(osm)
+		window.show_all()
+		osm.set_center_and_zoom(0.0, 15.360108333333333, 19)
+		deadline = GLib.get_monotonic_time() + 2000000
+		while (not requested_x or osm.get_property("tiles-queued")) and GLib.get_monotonic_time() < deadline:
+			Gtk.main_iteration_do(False)
+		map_x = osm.get_property("map-x")
+		self.assertEqual(map_x, 72835327)
+		self.assertEqual(map_x % 256, 255)
+		self.assertIn(284512, requested_x)
+		self.assertEqual(min(requested_x), 284512)
+
 if __name__ == "__main__":
 	unittest.main()
