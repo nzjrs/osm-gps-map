@@ -2756,13 +2756,30 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
 
     if (priv->layers)
     {
+        GSList *layers = g_slist_copy (priv->layers);
         GSList *list;
-        for(list = priv->layers; list != NULL; list = list->next)
+        gboolean handled = FALSE;
+
+        g_object_ref (map);
+        for (list = layers; list != NULL; list = list->next)
+            g_object_ref (list->data);
+        for (list = layers; list != NULL; list = list->next)
         {
-            OsmGpsMapLayer *layer = list->data;
-            if (osm_gps_map_layer_button_press(layer, map, event))
-                return FALSE;
+            if (!g_slist_find (priv->layers, list->data))
+                continue;
+            if (osm_gps_map_layer_button_press(list->data, map, event)) {
+                handled = TRUE;
+                break;
+            }
+            if (priv->is_disposed)
+                break;
         }
+        gslist_of_gobjects_free (&layers);
+        if (priv->is_disposed || handled) {
+            g_object_unref (map);
+            return FALSE;
+        }
+        g_object_unref (map);
     }
 
     if(event->button == 1)
@@ -2967,12 +2984,13 @@ osm_gps_map_button_release (GtkWidget *widget, GdkEventButton *event)
     {
         OsmGpsMapTrack *drag_track = priv->drag_track;
         OsmGpsMapPoint *drag_point = priv->drag_point;
+        int idx = g_slist_index (osm_gps_map_track_get_points (drag_track), drag_point);
 
         priv->is_dragging_point = FALSE;
         priv->drag_point = NULL;
         priv->drag_track = NULL;
         osm_gps_map_convert_screen_to_geographic(map, event->x, event->y, drag_point);
-        g_signal_emit_by_name(drag_track, "point-changed");
+        g_signal_emit_by_name(drag_track, "point-changed", idx);
     }
 
     priv->drag_counter = -1;
@@ -3055,8 +3073,16 @@ osm_gps_map_motion_notify (GtkWidget *widget, GdkEventMotion  *event)
 
     priv->is_dragging = TRUE;
 
-    if (priv->map_auto_center_enabled)
+    if (priv->map_auto_center_enabled) {
+        gpointer alive = map;
+        g_object_add_weak_pointer(G_OBJECT(map), &alive);
         g_object_set(G_OBJECT(widget), "auto-center", FALSE, NULL);
+        if (!alive)
+            return FALSE;
+        g_object_remove_weak_pointer(G_OBJECT(map), &alive);
+        if (priv->is_disposed || !priv->is_dragging)
+            return FALSE;
+    }
 
     priv->drag_mouse_dx = x - priv->drag_start_mouse_x;
     priv->drag_mouse_dy = y - priv->drag_start_mouse_y;
@@ -3129,11 +3155,21 @@ osm_gps_map_draw (GtkWidget *widget, cairo_t *cr)
     cairo_paint (cr);
 
     if (priv->layers) {
+        GSList *layers = g_slist_copy (priv->layers);
         GSList *list;
-        for(list = priv->layers; list != NULL; list = list->next) {
-            OsmGpsMapLayer *layer = list->data;
-            osm_gps_map_layer_draw(layer, map, cr);
+
+        g_object_ref (map);
+        for (list = layers; list != NULL; list = list->next)
+            g_object_ref (list->data);
+        for (list = layers; list != NULL; list = list->next) {
+            if (!g_slist_find (priv->layers, list->data))
+                continue;
+            osm_gps_map_layer_draw(list->data, map, cr);
+            if (priv->is_disposed)
+                break;
         }
+        gslist_of_gobjects_free (&layers);
+        g_object_unref (map);
     }
 
     return FALSE;
