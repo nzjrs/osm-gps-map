@@ -291,6 +291,7 @@ void
 osm_gps_map_track_add_point (OsmGpsMapTrack *track, const OsmGpsMapPoint *point)
 {
     g_return_if_fail (OSM_GPS_MAP_IS_TRACK (track));
+    g_return_if_fail (point != NULL);
     OsmGpsMapTrackPrivate *priv = track->priv;
 
     OsmGpsMapPoint *p = g_boxed_copy (OSM_TYPE_GPS_MAP_POINT, point);
@@ -317,6 +318,7 @@ osm_gps_map_track_insert_point (OsmGpsMapTrack* track, OsmGpsMapPoint* np, int p
 {
     // TODO: const OsmGpsMapPoint * like add_point (1.3)
     g_return_if_fail (OSM_GPS_MAP_IS_TRACK (track));
+    g_return_if_fail (np != NULL);
     OsmGpsMapTrackPrivate *priv = track->priv;
 
     OsmGpsMapPoint *p = g_boxed_copy (OSM_TYPE_GPS_MAP_POINT, np);
