@@ -2918,5 +2918,113 @@ class TestOsmGpsMap(unittest.TestCase):
 		self.assertIn(284512, requested_x)
 		self.assertEqual(min(requested_x), 284512)
 
+	def test_remove_last_ref_track_and_polygon(self):
+		import ctypes
+		lib = ctypes.CDLL("libosmgpsmap-1.0.so.1")
+		gobj = ctypes.CDLL("libgobject-2.0.so.0")
+		lib.osm_gps_map_new.restype = ctypes.c_void_p
+		lib.osm_gps_map_track_new.restype = ctypes.c_void_p
+		lib.osm_gps_map_polygon_new.restype = ctypes.c_void_p
+		lib.osm_gps_map_track_add.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+		lib.osm_gps_map_track_remove.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+		lib.osm_gps_map_track_remove.restype = ctypes.c_int
+		lib.osm_gps_map_polygon_add.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+		lib.osm_gps_map_polygon_remove.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+		lib.osm_gps_map_polygon_remove.restype = ctypes.c_int
+		gobj.g_object_ref_sink.argtypes = [ctypes.c_void_p]
+		gobj.g_object_ref_sink.restype = ctypes.c_void_p
+		gobj.g_object_unref.argtypes = [ctypes.c_void_p]
+		WEAK_NOTIFY = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+		gobj.g_object_weak_ref.argtypes = [ctypes.c_void_p, WEAK_NOTIFY, ctypes.c_void_p]
+
+		map_ptr = gobj.g_object_ref_sink(lib.osm_gps_map_new())
+		self.addCleanup(gobj.g_object_unref, map_ptr)
+
+		finalized = []
+		cb = WEAK_NOTIFY(lambda _data, ptr: finalized.append(ptr))
+
+		track_ptr = lib.osm_gps_map_track_new()
+		gobj.g_object_weak_ref(track_ptr, cb, None)
+		lib.osm_gps_map_track_add(map_ptr, track_ptr)
+		gobj.g_object_unref(track_ptr)
+		self.assertEqual(finalized, [])
+		self.assertEqual(lib.osm_gps_map_track_remove(map_ptr, track_ptr), 1)
+		self.assertEqual(finalized, [track_ptr])
+
+		poly_ptr = lib.osm_gps_map_polygon_new()
+		gobj.g_object_weak_ref(poly_ptr, cb, None)
+		lib.osm_gps_map_polygon_add(map_ptr, poly_ptr)
+		gobj.g_object_unref(poly_ptr)
+		self.assertEqual(finalized, [track_ptr])
+		self.assertEqual(lib.osm_gps_map_polygon_remove(map_ptr, poly_ptr), 1)
+		self.assertEqual(finalized, [track_ptr, poly_ptr])
+
+	def test_removing_dragged_track_or_polygon_cancels_point_drag(self):
+		import gc
+		for kind, remove_all in (("track", False), ("track", True),
+					 ("polygon", False), ("polygon", True)):
+			with self.subTest(kind=kind, remove_all=remove_all):
+				osm = OsmGpsMap.Map(repo_uri="none://", tile_cache="none://",
+						    auto_download=False)
+				changed = []
+				if kind == "track":
+					item = OsmGpsMap.MapTrack()
+					item.set_property("editable", True)
+					item.add_point(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+					item.connect("point-changed", lambda *_: changed.append(True))
+					osm.track_add(item)
+				else:
+					item = OsmGpsMap.MapPolygon.new()
+					item.set_property("editable", True)
+					poly_track = item.get_track()
+					poly_track.add_point(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+					poly_track.connect("point-changed", lambda *_: changed.append(True))
+					osm.polygon_add(item)
+					del poly_track
+
+				pixbuf = self._render_offscreen(
+					osm, 400, 300,
+					setup=lambda: osm.set_center_and_zoom(0.0, 0.0, 3))
+				self.assertIsNotNone(pixbuf)
+				x, y = osm.convert_geographic_to_screen(
+					OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+
+				press = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
+				press.button.button = 1
+				press.button.x = x
+				press.button.y = y
+				press.button.window = osm.get_window()
+				osm.emit("button-press-event", press)
+
+				if kind == "track":
+					if remove_all:
+						osm.track_remove_all()
+					else:
+						self.assertTrue(osm.track_remove(item))
+				else:
+					if remove_all:
+						osm.polygon_remove_all()
+					else:
+						self.assertTrue(osm.polygon_remove(item))
+				del item
+				gc.collect()
+
+				motion = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
+				motion.motion.x = x + 20
+				motion.motion.y = y + 20
+				motion.motion.state = Gdk.ModifierType.BUTTON1_MASK
+				motion.motion.window = osm.get_window()
+				osm.emit("motion-notify-event", motion)
+
+				release = Gdk.Event.new(Gdk.EventType.BUTTON_RELEASE)
+				release.button.button = 1
+				release.button.x = x + 20
+				release.button.y = y + 20
+				release.button.window = osm.get_window()
+				osm.emit("button-release-event", release)
+				while Gtk.events_pending():
+					Gtk.main_iteration_do(False)
+				self.assertEqual(changed, [])
+
 if __name__ == "__main__":
 	unittest.main()
