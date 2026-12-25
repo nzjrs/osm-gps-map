@@ -2139,6 +2139,19 @@ disconnect_track_signals (OsmGpsMapTrack *track, OsmGpsMap *map)
 }
 
 static void
+cancel_point_drag (OsmGpsMapPrivate *priv, OsmGpsMapTrack *track)
+{
+    if (!priv->is_dragging_point)
+        return;
+    if (track != NULL && priv->drag_track != track)
+        return;
+    priv->is_dragging_point = FALSE;
+    priv->drag_point = NULL;
+    priv->drag_track = NULL;
+    priv->is_button_down = FALSE;
+}
+
+static void
 osm_gps_map_init (OsmGpsMap *object)
 {
     int i;
@@ -2367,6 +2380,7 @@ osm_gps_map_dispose (GObject *object)
     priv->drag_counter = -1;
     priv->drag_mouse_dx = 0;
     priv->drag_mouse_dy = 0;
+    cancel_point_drag(priv, NULL);
 
     if (priv->soup_session) {
         soup_session_abort(priv->soup_session);
@@ -2951,9 +2965,14 @@ osm_gps_map_button_release (GtkWidget *widget, GdkEventButton *event)
 
     if( priv->is_dragging_point)
     {
+        OsmGpsMapTrack *drag_track = priv->drag_track;
+        OsmGpsMapPoint *drag_point = priv->drag_point;
+
         priv->is_dragging_point = FALSE;
-        osm_gps_map_convert_screen_to_geographic(map, event->x, event->y, priv->drag_point);
-        g_signal_emit_by_name(priv->drag_track, "point-changed");
+        priv->drag_point = NULL;
+        priv->drag_track = NULL;
+        osm_gps_map_convert_screen_to_geographic(map, event->x, event->y, drag_point);
+        g_signal_emit_by_name(drag_track, "point-changed");
     }
 
     priv->drag_counter = -1;
@@ -4076,8 +4095,10 @@ osm_gps_map_track_remove_all (OsmGpsMap *map)
 {
     g_return_if_fail (OSM_GPS_MAP_IS_MAP (map));
 
-    for (GSList *l = map->priv->tracks; l != NULL; l = l->next)
-        disconnect_track_signals(l->data, map);
+    for (GSList *l = map->priv->tracks; l != NULL; l = l->next) {
+        cancel_point_drag (map->priv, l->data);
+        disconnect_track_signals (l->data, map);
+    }
     gslist_of_gobjects_free(&map->priv->tracks);
     osm_gps_map_map_redraw_idle(map);
 }
@@ -4099,9 +4120,15 @@ osm_gps_map_track_remove (OsmGpsMap *map, OsmGpsMapTrack *track)
     g_return_val_if_fail (OSM_GPS_MAP_IS_MAP (map), FALSE);
     g_return_val_if_fail (track != NULL, FALSE);
 
-    data = gslist_remove_one_gobject (&map->priv->tracks, G_OBJECT(track));
-    if (data && !g_slist_find (map->priv->tracks, track))
-        disconnect_track_signals (track, map);
+    data = g_slist_find (map->priv->tracks, track);
+    if (data) {
+        map->priv->tracks = g_slist_delete_link (map->priv->tracks, data);
+        if (!g_slist_find (map->priv->tracks, track)) {
+            cancel_point_drag (map->priv, track);
+            disconnect_track_signals (track, map);
+        }
+        g_object_unref (track);
+    }
     osm_gps_map_map_redraw_idle(map);
     return data != NULL;
 }
@@ -4133,8 +4160,11 @@ osm_gps_map_polygon_remove_all(OsmGpsMap *map)
 {
     g_return_if_fail (OSM_GPS_MAP_IS_MAP (map));
 
-    for (GSList *l = map->priv->polygons; l != NULL; l = l->next)
-        disconnect_track_signals(osm_gps_map_polygon_get_track(l->data), map);
+    for (GSList *l = map->priv->polygons; l != NULL; l = l->next) {
+        OsmGpsMapTrack *track = osm_gps_map_polygon_get_track (l->data);
+        cancel_point_drag (map->priv, track);
+        disconnect_track_signals (track, map);
+    }
     gslist_of_gobjects_free(&map->priv->polygons);
     osm_gps_map_map_redraw_idle(map);
 }
@@ -4147,9 +4177,16 @@ osm_gps_map_polygon_remove(OsmGpsMap *map, OsmGpsMapPolygon *poly)
     g_return_val_if_fail (OSM_GPS_MAP_IS_MAP (map), FALSE);
     g_return_val_if_fail (poly != NULL, FALSE);
 
-    data = gslist_remove_one_gobject (&map->priv->polygons, G_OBJECT(poly));
-    if (data && !g_slist_find (map->priv->polygons, poly))
-        disconnect_track_signals (osm_gps_map_polygon_get_track (poly), map);
+    data = g_slist_find (map->priv->polygons, poly);
+    if (data) {
+        map->priv->polygons = g_slist_delete_link (map->priv->polygons, data);
+        if (!g_slist_find (map->priv->polygons, poly)) {
+            OsmGpsMapTrack *track = osm_gps_map_polygon_get_track (poly);
+            cancel_point_drag (map->priv, track);
+            disconnect_track_signals (track, map);
+        }
+        g_object_unref (poly);
+    }
     osm_gps_map_map_redraw_idle(map);
     return data != NULL;
 }
