@@ -146,7 +146,6 @@
 #define EXTRA_BORDER                (0)
 #define OSM_GPS_MAP_SCROLL_STEP     (10)
 #define USER_AGENT                  "libosmgpsmap/" VERSION
-#define DOWNLOAD_RETRIES            3
 #define MAX_DOWNLOAD_TILES          10000
 #define DOT_RADIUS                  4.0
 
@@ -177,6 +176,7 @@ struct _OsmGpsMapPrivate
     guint redraw_cycle;
     /* ID of the idle redraw operation */
     guint idle_map_redraw;
+    guint redraw_retry_delay;
 
     //how we download tiles
     SoupSession *soup_session;
@@ -251,6 +251,7 @@ struct _OsmGpsMapPrivate
     /* state flags */
     guint is_disposed : 1;
     guint is_constructed : 1;
+    guint redraw_pending : 1;
     guint is_dragging : 1;
     guint is_button_down : 1;
     guint is_fullscreen : 1;
@@ -269,13 +270,24 @@ typedef struct
 typedef struct {
     /* The details of the tile to download */
     char *uri;
+    char *request_uri;
     char *folder;
     char *filename;
     OsmGpsMap *map;
     /* whether to redraw the map when the tile arrives */
     gboolean redraw;
-    int ttl;
 } OsmTileDownload;
+
+typedef struct {
+    GCancellable *cancellable;
+    int zoom;
+    int x;
+    int y;
+    gboolean redraw;
+    gboolean stale_cancelled;
+    gboolean explicit;
+    gboolean requeue;
+} OsmTileQueueEntry;
 
 enum
 {
@@ -314,9 +326,10 @@ G_DEFINE_TYPE_WITH_PRIVATE (OsmGpsMap, osm_gps_map, GTK_TYPE_DRAWING_AREA);
  * Drawing function forward defintions
  */
 static gchar    *replace_string(const gchar *src, const gchar *from, const gchar *to);
-static gchar    *replace_map_uri(OsmGpsMap *map, const gchar *uri, int zoom, int x, int y);
+static gchar    *replace_map_uri(OsmGpsMap *map, const gchar *uri, int zoom, int x, int y, gboolean random_shard);
 static void     osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, gpointer user_data);
 static void     osm_gps_map_download_tile (OsmGpsMap *map, int zoom, int x, int y, gboolean redraw);
+static void     osm_gps_map_download_tile_full (OsmGpsMap *map, int zoom, int x, int y, gboolean redraw, gboolean explicit, const gchar *selected_uri);
 static GdkPixbuf* osm_gps_map_render_tile_upscaled (OsmGpsMap *map, GdkPixbuf *tile, int tile_zoom, int zoom, int x, int y);
 
 static void
@@ -324,6 +337,13 @@ cached_tile_free (OsmCachedTile *tile)
 {
     g_object_unref (tile->pixbuf);
     g_slice_free (OsmCachedTile, tile);
+}
+
+static void
+tile_queue_entry_free (OsmTileQueueEntry *entry)
+{
+    g_clear_object (&entry->cancellable);
+    g_free (entry);
 }
 
 static gboolean
@@ -483,7 +503,7 @@ inspect_map_uri(OsmGpsMapPrivate *priv)
 }
 
 static gchar *
-replace_map_uri(OsmGpsMap *map, const gchar *uri, int zoom, int x, int y)
+replace_map_uri(OsmGpsMap *map, const gchar *uri, int zoom, int x, int y, gboolean random_shard)
 {
     OsmGpsMapPrivate *priv = map->priv;
     char *url;
@@ -535,7 +555,10 @@ replace_map_uri(OsmGpsMap *map, const gchar *uri, int zoom, int x, int y)
                 //                    zoom - (MAX_ZOOM - 17));
                 break;
             case URI_HAS_R:
-                g_snprintf(s, sizeof(s), "%d", g_random_int_range(0,4));
+                if (random_shard)
+                    g_snprintf(s, sizeof(s), "%d", g_random_int_range(0,4));
+                else
+                    g_snprintf(s, sizeof(s), "0");
                 url = replace_string(url, URI_MARKER_R, s);
                 break;
             default:
@@ -738,8 +761,6 @@ osm_gps_map_blit_tile(OsmGpsMap *map, GdkPixbuf *pixbuf, cairo_t *cr, int offset
     }
 }
 
-#define MSG_RESPONSE_LEN_FORMAT "%"G_GOFFSET_FORMAT
-
 static void
 osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, gpointer user_data)
 {
@@ -755,6 +776,12 @@ osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, 
     GBytes *body = soup_session_send_and_read_finish (session, result, &error);
 
     if (!priv->is_disposed && body && SOUP_STATUS_IS_SUCCESSFUL (soup_status)) {
+        /* the viewport may have requested this tile after the download
+         * started; use the queue entry's current preference */
+        OsmTileQueueEntry *entry = g_hash_table_lookup (priv->tile_queue, dl->uri);
+        if (entry)
+            dl->redraw = entry->redraw;
+
         /* save tile into cachedir if one has been specified */
         if (priv->cache_dir) {
             if (g_mkdir_with_parents(dl->folder,0700) == 0) {
@@ -762,7 +789,7 @@ osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, 
                 if (file != NULL) {
                     fwrite (g_bytes_get_data(body, NULL), 1, g_bytes_get_size(body), file);
                     file_saved = TRUE;
-                    g_debug("Wrote "MSG_RESPONSE_LEN_FORMAT" bytes to %s", g_bytes_get_size(body), dl->filename);
+                    g_debug("Wrote %"G_GSIZE_FORMAT" bytes to %s", g_bytes_get_size(body), dl->filename);
                     fclose (file);
 
                 }
@@ -822,20 +849,40 @@ osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, 
         g_object_notify(G_OBJECT(map), "tiles-queued");
     } else if (!priv->is_disposed) {
         if ((soup_status == SOUP_STATUS_NOT_FOUND) || (soup_status == SOUP_STATUS_FORBIDDEN)) {
-            g_hash_table_insert(priv->missing_tiles, dl->uri, NULL);
+            g_hash_table_insert(priv->missing_tiles, g_strdup(dl->request_uri), NULL);
             g_hash_table_remove(priv->tile_queue, dl->uri);
             g_object_notify(G_OBJECT(map), "tiles-queued");
         } else if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-            /* called as application exit or after osm_gps_map_download_cancel_all */
+            /* called as application exit, after osm_gps_map_download_cancel_all,
+             * or by the viewport cancel pass */
+            OsmTileQueueEntry *entry = g_hash_table_lookup (priv->tile_queue, dl->uri);
+            gboolean stale_cancelled = entry && entry->stale_cancelled;
+            gboolean requeue = entry && entry->requeue;
+            int requeue_zoom = entry ? entry->zoom : 0;
+            int requeue_x = entry ? entry->x : 0;
+            int requeue_y = entry ? entry->y : 0;
+            gboolean requeue_redraw = entry && entry->redraw;
+            gboolean requeue_explicit = entry && entry->explicit;
+
             g_hash_table_remove(priv->tile_queue, dl->uri);
+
+            /* an explicit download_maps() request arrived after the viewport
+             * cancelled this download: start it again */
+            if (requeue)
+                osm_gps_map_download_tile_full (map, requeue_zoom, requeue_x,
+                                                requeue_y, requeue_redraw,
+                                                requeue_explicit, NULL);
+
             g_object_notify(G_OBJECT(map), "tiles-queued");
+
+            /* The viewport cancelled this tile after it scrolled off screen.
+             * If it is visible again, redraw so it gets queued again instead
+             * of staying blank. */
+            if (!priv->is_disposed && !requeue && stale_cancelled)
+                osm_gps_map_map_redraw_idle (map);
         } else {
-            g_warning("Error downloading tile: %d - %s", soup_status, soup_status_get_phrase(soup_status));
-            //dl->ttl--;
-            //if (dl->ttl) {
-            //    soup_session_requeue_message(session, msg);
-            //    return;
-            //}
+            g_warning("Error downloading tile: %d - %s", soup_status,
+                      error ? error->message : soup_status_get_phrase(soup_status));
 
             g_hash_table_remove(priv->tile_queue, dl->uri);
             g_object_notify(G_OBJECT(map), "tiles-queued");
@@ -845,6 +892,7 @@ osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, 
     if (body)
         g_bytes_unref (body);
     g_clear_error (&error);
+    g_free(dl->request_uri);
     g_free(dl->folder);
     g_free(dl->filename);
     g_free(dl);
@@ -854,74 +902,116 @@ osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, 
 }
 
 static void
-osm_gps_map_download_tile (OsmGpsMap *map, int zoom, int x, int y, gboolean redraw)
+osm_gps_map_download_tile_full (OsmGpsMap *map, int zoom, int x, int y,
+                                gboolean redraw, gboolean explicit, const gchar *selected_uri)
 {
     SoupMessage *msg;
     OsmGpsMapPrivate *priv = map->priv;
     OsmTileDownload *dl = g_new0(OsmTileDownload,1);
-
-    // set retries
-    dl->ttl = DOWNLOAD_RETRIES;
+    OsmTileQueueEntry *entry;
 
     //calculate the uri to download
-    dl->uri = replace_map_uri(map, priv->repo_uri, zoom, x, y);
+    dl->uri = replace_map_uri(map, priv->repo_uri, zoom, x, y, FALSE);
 
-    //check the tile has not already been queued for download,
-    //or has been attempted, and its missing
-    if (g_hash_table_lookup_extended(priv->tile_queue, dl->uri, NULL, NULL) ||
-        g_hash_table_lookup_extended(priv->missing_tiles, dl->uri, NULL, NULL) )
+    entry = g_hash_table_lookup (priv->tile_queue, dl->uri);
+
+    //check the tile has not already been queued for download
+    if (entry)
     {
+        if (redraw) {
+            /* the viewport now wants a tile queued by download_maps() */
+            entry->redraw = TRUE;
+            if (!entry->stale_cancelled &&
+                g_cancellable_is_cancelled (entry->cancellable))
+                entry->requeue = TRUE;
+        }
+        if (explicit) {
+            /* An explicit download_maps() request must survive viewport
+             * pans. */
+            entry->explicit = TRUE;
+            /* the viewport already cancelled it; retry when it finishes */
+            if (g_cancellable_is_cancelled (entry->cancellable))
+                entry->requeue = TRUE;
+        }
         g_debug("Tile already downloading (or missing)");
         g_free(dl->uri);
         g_free(dl);
-    } else {
-        dl->folder = g_strdup_printf("%s%c%d%c%d%c",
-                            priv->cache_dir, G_DIR_SEPARATOR,
-                            zoom, G_DIR_SEPARATOR,
-                            x, G_DIR_SEPARATOR);
-        dl->filename = g_strdup_printf("%s%d.%s",
-                            dl->folder,
-                            y,
-                            priv->image_format);
-        dl->map = map;
-        dl->redraw = redraw;
+        return;
+    }
 
-        g_debug("Download tile: %d,%d z:%d\n\t%s --> %s", x, y, zoom, dl->uri, dl->filename);
+    dl->request_uri = selected_uri
+        ? g_strdup(selected_uri)
+        : replace_map_uri(map, priv->repo_uri, zoom, x, y, TRUE);
 
-        msg = soup_message_new (SOUP_METHOD_GET, dl->uri);
-        if (msg) {
-            if (priv->is_google) {
-                //Set maps.google.com as the referrer
-                g_debug("Setting Google Referrer");
-                soup_message_headers_append(soup_message_get_request_headers(msg), "Referer", "http://maps.google.com/");
-                //For google satelite also set the appropriate cookie value
-                if (priv->uri_format & URI_HAS_Q) {
-                    const char *cookie = g_getenv("GOOGLE_COOKIE");
-                    if (cookie) {
-                        g_debug("Adding Google Cookie");
-                        soup_message_headers_append(soup_message_get_request_headers(msg), "Cookie", cookie);
-                    }
+    if (g_hash_table_lookup_extended(priv->missing_tiles, dl->request_uri, NULL, NULL)) {
+        g_debug("Tile already downloading (or missing)");
+        g_free(dl->request_uri);
+        g_free(dl->uri);
+        g_free(dl);
+        return;
+    }
+
+    dl->folder = g_strdup_printf("%s%c%d%c%d%c",
+                        priv->cache_dir, G_DIR_SEPARATOR,
+                        zoom, G_DIR_SEPARATOR,
+                        x, G_DIR_SEPARATOR);
+    dl->filename = g_strdup_printf("%s%d.%s",
+                        dl->folder,
+                        y,
+                        priv->image_format);
+    dl->map = map;
+    dl->redraw = redraw;
+
+    g_debug("Download tile: %d,%d z:%d\n\t%s --> %s", x, y, zoom, dl->request_uri, dl->filename);
+
+    msg = soup_message_new (SOUP_METHOD_GET, dl->request_uri);
+    if (msg) {
+        if (priv->is_google) {
+            //Set maps.google.com as the referrer
+            g_debug("Setting Google Referrer");
+            soup_message_headers_append(soup_message_get_request_headers(msg), "Referer", "http://maps.google.com/");
+            //For google satelite also set the appropriate cookie value
+            if (priv->uri_format & URI_HAS_Q) {
+                const char *cookie = g_getenv("GOOGLE_COOKIE");
+                if (cookie) {
+                    g_debug("Adding Google Cookie");
+                    soup_message_headers_append(soup_message_get_request_headers(msg), "Cookie", cookie);
                 }
             }
-
-            GCancellable *cancellable = g_cancellable_new ();
-            g_hash_table_insert (priv->tile_queue, dl->uri, cancellable);
-            dl->map = g_object_ref (map);
-            /* the soup session unrefs the message when the download finishes */
-            soup_session_send_and_read_async(priv->soup_session, msg,
-                                    G_PRIORITY_DEFAULT,
-                                    cancellable,
-                                    (GAsyncReadyCallback)osm_gps_map_tile_download_complete,
-                                    dl);
-            g_object_notify (G_OBJECT (map), "tiles-queued");
-        } else {
-            g_warning("Could not create soup message");
-            g_free(dl->uri);
-            g_free(dl->folder);
-            g_free(dl->filename);
-            g_free(dl);
         }
+
+        GCancellable *cancellable = g_cancellable_new ();
+        entry = g_new0 (OsmTileQueueEntry, 1);
+        entry->cancellable = cancellable;
+        entry->zoom = zoom;
+        entry->x = x;
+        entry->y = y;
+        entry->redraw = redraw;
+        entry->explicit = explicit;
+        g_hash_table_insert (priv->tile_queue, dl->uri, entry);
+        dl->map = g_object_ref (map);
+        /* libsoup does not take ownership of the message */
+        soup_session_send_and_read_async(priv->soup_session, msg,
+                                redraw ? G_PRIORITY_DEFAULT : G_PRIORITY_DEFAULT_IDLE,
+                                cancellable,
+                                (GAsyncReadyCallback)osm_gps_map_tile_download_complete,
+                                dl);
+        g_object_unref (msg);
+        g_object_notify (G_OBJECT (map), "tiles-queued");
+    } else {
+        g_warning("Could not create soup message");
+        g_free(dl->request_uri);
+        g_free(dl->uri);
+        g_free(dl->folder);
+        g_free(dl->filename);
+        g_free(dl);
     }
+}
+
+static void
+osm_gps_map_download_tile (OsmGpsMap *map, int zoom, int x, int y, gboolean redraw)
+{
+    osm_gps_map_download_tile_full (map, zoom, x, y, redraw, !redraw, NULL);
 }
 
 static GdkPixbuf *
@@ -1040,13 +1130,60 @@ osm_gps_map_render_missing_tile (OsmGpsMap *map, int zoom, int x, int y)
     return osm_gps_map_render_missing_tile_upscaled (map, zoom, x, y);
 }
 
+static inline int
+osm_gps_map_effective_zoom_offset (OsmGpsMapPrivate *priv, int zoom)
+{
+    return (zoom > MIN_ZOOM) ? CLAMP (priv->tile_zoom_offset, 0, zoom - MIN_ZOOM) : 0;
+}
+
+static void
+osm_gps_map_cancel_stale_tiles (OsmGpsMap *map, int tile_x0, int tile_y0,
+                                int tiles_nx, int tiles_ny)
+{
+    OsmGpsMapPrivate *priv = map->priv;
+    GHashTableIter iter;
+    gpointer value;
+    int zoom = priv->map_zoom;
+    int x0 = tile_x0;
+    int x1 = tile_x0 + tiles_nx - 1;
+    int y0 = tile_y0;
+    int y1 = tile_y0 + tiles_ny - 1;
+    int zoom_offset = osm_gps_map_effective_zoom_offset (priv, zoom);
+
+    /* same virtual-to-tile mapping as osm_gps_map_load_tile */
+    if (zoom > MIN_ZOOM) {
+        zoom -= zoom_offset;
+        x0 >>= zoom_offset;
+        x1 >>= zoom_offset;
+        y0 >>= zoom_offset;
+        y1 >>= zoom_offset;
+    }
+
+    g_hash_table_iter_init (&iter, priv->tile_queue);
+    while (g_hash_table_iter_next (&iter, NULL, &value)) {
+        OsmTileQueueEntry *entry = value;
+
+        /* download_maps() jobs are explicit and must not be cancelled */
+        if (entry->explicit)
+            continue;
+
+        if (entry->zoom != zoom ||
+            entry->x < x0 || entry->x > x1 ||
+            entry->y < y0 || entry->y > y1) {
+            entry->stale_cancelled = TRUE;
+            entry->requeue = FALSE;
+            g_cancellable_cancel (entry->cancellable);
+        }
+    }
+}
+
 static void
 osm_gps_map_load_tile (OsmGpsMap *map, cairo_t *cr, int zoom, int x, int y, int offset_x, int offset_y)
 {
     OsmGpsMapPrivate *priv = map->priv;
     gchar *filename;
     GdkPixbuf *pixbuf;
-    int zoom_offset = priv->tile_zoom_offset;
+    int zoom_offset = osm_gps_map_effective_zoom_offset (priv, zoom);
     int target_x, target_y;
 
     g_debug("Load virtual tile %d,%d (%d,%d) z:%d", x, y, offset_x, offset_y, zoom);
@@ -1076,8 +1213,7 @@ osm_gps_map_load_tile (OsmGpsMap *map, cairo_t *cr, int zoom, int x, int y, int 
                 priv->image_format);
 
     /* try to get file from internal cache first */
-    if(!(pixbuf = osm_gps_map_load_cached_tile(map, zoom, x, y)))
-        pixbuf = gdk_pixbuf_new_from_file (filename, NULL);
+    pixbuf = osm_gps_map_load_cached_tile(map, zoom, x, y);
 
     if(pixbuf) {
         g_debug("Found tile %s", filename);
@@ -1087,6 +1223,10 @@ osm_gps_map_load_tile (OsmGpsMap *map, cairo_t *cr, int zoom, int x, int y, int 
     } else {
         if (priv->map_auto_download_enabled) {
             osm_gps_map_download_tile(map, zoom, x, y, TRUE);
+            if (priv->is_disposed) {
+                g_free(filename);
+                return;
+            }
         }
 
         /* try to render the tile by scaling cached tiles from other zoom
@@ -1154,12 +1294,16 @@ osm_gps_map_fill_tiles_pixel (OsmGpsMap *map, cairo_t *cr)
                                       priv->map_zoom,
                                       i,j,
                                       offset_xn - EXTRA_BORDER,offset_yn - EXTRA_BORDER);
+                if (priv->is_disposed)
+                    return;
             }
             offset_yn += TILESIZE;
         }
         offset_xn += TILESIZE;
         offset_yn = offset_y + EXTRA_BORDER;
     }
+
+    osm_gps_map_cancel_stale_tiles(map, tile_x0, tile_y0, tiles_nx, tiles_ny);
 }
 
 static void
@@ -1462,6 +1606,48 @@ osm_gps_map_purge_cache (OsmGpsMap *map)
    g_hash_table_foreach_remove(priv->tile_cache, osm_gps_map_purge_cache_check, priv);
 }
 
+static gboolean
+osm_gps_map_layers_busy (OsmGpsMap *map)
+{
+    OsmGpsMapPrivate *priv = map->priv;
+    GSList *layers = g_slist_copy (priv->layers);
+    GSList *list;
+    GSList *current;
+    gboolean busy = FALSE;
+    gboolean mapped = gtk_widget_get_mapped (GTK_WIDGET (map));
+
+    for (list = layers; list != NULL; list = list->next)
+        g_object_ref (list->data);
+
+    for (list = layers; list != NULL; list = list->next) {
+        gboolean now_mapped;
+
+        if (!g_slist_find (priv->layers, list->data))
+            continue;
+        busy = osm_gps_map_layer_busy (list->data);
+        if (priv->is_disposed)
+            break;
+        now_mapped = gtk_widget_get_mapped (GTK_WIDGET (map));
+        if (mapped && !now_mapped)
+            break;
+        mapped = now_mapped;
+        if (busy && g_slist_find (priv->layers, list->data))
+            break;
+        busy = FALSE;
+        for (current = priv->layers; current != NULL; current = current->next) {
+            if (!g_slist_find (layers, current->data)) {
+                busy = TRUE;
+                break;
+            }
+        }
+        if (busy)
+            break;
+    }
+
+    gslist_of_gobjects_free (&layers);
+    return busy;
+}
+
 gboolean
 osm_gps_map_map_redraw (OsmGpsMap *map)
 {
@@ -1469,31 +1655,57 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
     int w, h;
     OsmGpsMapPrivate *priv = map->priv;
     GtkWidget *widget = GTK_WIDGET(map);
-
-    priv->idle_map_redraw = 0;
+    gboolean mapped;
+    gboolean now_mapped;
 
     /* dont't redraw if we have not been shown yet */
-    if (!priv->pixmap)
+    if (priv->is_disposed || !priv->pixmap)
         return FALSE;
+
+    mapped = gtk_widget_get_mapped (widget);
+    g_object_ref (map);
 
     /* don't redraw the entire map while the OSD is doing */
     /* some animation or the like. This is to keep the animation */
     /* fluid */
-    if (priv->layers) {
-        GSList *list;
-        for(list = priv->layers; list != NULL; list = list->next) {
-            OsmGpsMapLayer *layer = list->data;
-            if (osm_gps_map_layer_busy(layer))
-                return FALSE;
+    {
+        gboolean busy = osm_gps_map_layers_busy (map);
+        if (priv->is_disposed) {
+            g_object_unref (map);
+            return FALSE;
+        }
+        now_mapped = gtk_widget_get_mapped (widget);
+        if (mapped && !now_mapped) {
+            priv->redraw_pending = TRUE;
+            g_object_unref (map);
+            return FALSE;
+        }
+        mapped = now_mapped;
+        if (busy) {
+            if (mapped)
+                osm_gps_map_map_redraw_idle (map);
+            else
+                priv->redraw_pending = TRUE;
+            g_object_unref (map);
+            return FALSE;
         }
     }
+    priv->redraw_retry_delay = 0;
 
     /* the motion_notify handler uses priv->surface to redraw the area; if we
      * change it while we are dragging, we will end up showing it in the wrong
      * place. This could be fixed by carefully recompute the coordinates, but
      * for now it's easier just to disable redrawing the map while dragging */
-    if (priv->is_dragging)
+    if (priv->is_dragging) {
+        g_object_unref (map);
         return FALSE;
+    }
+
+    if (priv->idle_map_redraw != 0) {
+        g_source_remove (priv->idle_map_redraw);
+        priv->idle_map_redraw = 0;
+    }
+    priv->redraw_pending = FALSE;
 
     /* paint to the backing surface */
     cr = cairo_create (priv->pixmap);
@@ -1510,6 +1722,19 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
     draw_white_rectangle(cr, 0, 0, w + EXTRA_BORDER * 2, h + EXTRA_BORDER * 2);
 
     osm_gps_map_fill_tiles_pixel(map, cr);
+    if (priv->is_disposed) {
+        cairo_destroy (cr);
+        g_object_unref (map);
+        return FALSE;
+    }
+    now_mapped = gtk_widget_get_mapped (widget);
+    if (mapped && !now_mapped) {
+        priv->redraw_pending = TRUE;
+        cairo_destroy (cr);
+        g_object_unref (map);
+        return FALSE;
+    }
+    mapped = now_mapped;
 
     osm_gps_map_print_tracks(map, cr);
     osm_gps_map_print_polygons(map, cr);
@@ -1520,13 +1745,60 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
         OsmGpsMapClass *klass = OSM_GPS_MAP_GET_CLASS(map);
         if (klass->draw_gps_point)
             klass->draw_gps_point (map, cr);
+        if (priv->is_disposed) {
+            cairo_destroy (cr);
+            g_object_unref (map);
+            return FALSE;
+        }
+        now_mapped = gtk_widget_get_mapped (widget);
+        if (mapped && !now_mapped) {
+            priv->redraw_pending = TRUE;
+            cairo_destroy (cr);
+            g_object_unref (map);
+            return FALSE;
+        }
+        mapped = now_mapped;
     }
 
     if (priv->layers) {
+        GSList *layers = g_slist_copy (priv->layers);
         GSList *list;
-        for(list = priv->layers; list != NULL; list = list->next) {
-            OsmGpsMapLayer *layer = list->data;
-            osm_gps_map_layer_render (layer, map);
+        gboolean hidden = FALSE;
+
+        for (list = layers; list != NULL; list = list->next)
+            g_object_ref (list->data);
+        for (list = layers; list != NULL; list = list->next) {
+            if (!g_slist_find (priv->layers, list->data))
+                continue;
+            osm_gps_map_layer_render (list->data, map);
+            if (priv->is_disposed)
+                break;
+            now_mapped = gtk_widget_get_mapped (widget);
+            if (mapped && !now_mapped) {
+                hidden = TRUE;
+                break;
+            }
+            mapped = now_mapped;
+        }
+        if (!priv->is_disposed && !hidden) {
+            for (list = priv->layers; list != NULL; list = list->next) {
+                if (!g_slist_find (layers, list->data)) {
+                    osm_gps_map_map_redraw_idle (map);
+                    break;
+                }
+            }
+        }
+        gslist_of_gobjects_free (&layers);
+        if (priv->is_disposed) {
+            cairo_destroy (cr);
+            g_object_unref (map);
+            return FALSE;
+        }
+        if (hidden) {
+            priv->redraw_pending = TRUE;
+            cairo_destroy (cr);
+            g_object_unref (map);
+            return FALSE;
         }
     }
 
@@ -1534,8 +1806,60 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
     gtk_widget_queue_draw (GTK_WIDGET (map));
 
     cairo_destroy (cr);
+    g_object_unref (map);
 
     return FALSE;
+}
+
+static gboolean
+osm_gps_map_map_redraw_idle_cb (gpointer data)
+{
+    OsmGpsMap *map = OSM_GPS_MAP (data);
+    OsmGpsMapPrivate *priv = map->priv;
+    gboolean ret;
+    gboolean mapped;
+    gboolean now_mapped;
+
+    g_object_ref (map);
+
+    priv->idle_map_redraw = 0;
+    if (priv->is_disposed) {
+        g_object_unref (map);
+        return FALSE;
+    }
+
+    priv->redraw_pending = FALSE;
+    mapped = gtk_widget_get_mapped (GTK_WIDGET (map));
+    if (priv->pixmap) {
+        gboolean busy = osm_gps_map_layers_busy (map);
+        if (priv->is_disposed) {
+            g_object_unref (map);
+            return FALSE;
+        }
+        now_mapped = gtk_widget_get_mapped (GTK_WIDGET (map));
+        if (mapped && !now_mapped) {
+            priv->redraw_pending = TRUE;
+            g_object_unref (map);
+            return FALSE;
+        }
+        mapped = now_mapped;
+        if (busy) {
+            if (!mapped) {
+                priv->redraw_pending = TRUE;
+            } else if (priv->idle_map_redraw == 0) {
+                priv->redraw_retry_delay = priv->redraw_retry_delay
+                    ? MIN (priv->redraw_retry_delay * 2, 1000) : 50;
+                priv->idle_map_redraw = g_timeout_add_full (G_PRIORITY_DEFAULT_IDLE,
+                                                           priv->redraw_retry_delay,
+                                                           osm_gps_map_map_redraw_idle_cb, map, NULL);
+            }
+            g_object_unref (map);
+            return FALSE;
+        }
+    }
+    ret = osm_gps_map_map_redraw (map);
+    g_object_unref (map);
+    return ret;
 }
 
 void
@@ -1543,8 +1867,31 @@ osm_gps_map_map_redraw_idle (OsmGpsMap *map)
 {
     OsmGpsMapPrivate *priv = map->priv;
 
-    if (priv->idle_map_redraw == 0)
-        priv->idle_map_redraw = g_idle_add ((GSourceFunc)osm_gps_map_map_redraw, map);
+    if (!priv->is_disposed && priv->idle_map_redraw == 0)
+        priv->idle_map_redraw = g_idle_add (osm_gps_map_map_redraw_idle_cb, map);
+}
+
+static void
+osm_gps_map_widget_map (GtkWidget *widget)
+{
+    OsmGpsMap *map = OSM_GPS_MAP (widget);
+
+    GTK_WIDGET_CLASS (osm_gps_map_parent_class)->map (widget);
+    if (map->priv->redraw_pending)
+        osm_gps_map_map_redraw_idle (map);
+}
+
+static void
+osm_gps_map_widget_unmap (GtkWidget *widget)
+{
+    OsmGpsMapPrivate *priv = OSM_GPS_MAP (widget)->priv;
+
+    if (priv->idle_map_redraw != 0) {
+        g_source_remove (priv->idle_map_redraw);
+        priv->idle_map_redraw = 0;
+        priv->redraw_pending = TRUE;
+    }
+    GTK_WIDGET_CLASS (osm_gps_map_parent_class)->unmap (widget);
 }
 
 /* call this to update center_rlat and center_rlon after
@@ -1729,13 +2076,14 @@ osm_gps_map_init (OsmGpsMap *object)
     priv->soup_session = soup_session_new ();
     soup_session_set_user_agent (priv->soup_session, USER_AGENT);
 
-    /* hash table maps tile download URIs to cancellables and owns both */
+    /* hash table maps tile download URIs to queue entries and owns both */
     priv->tile_queue = g_hash_table_new_full (g_str_hash, g_str_equal,
-                                              g_free, g_object_unref);
+                                              g_free, (GDestroyNotify)tile_queue_entry_free);
 
     //Some mapping providers (Google) have varying degrees of tiles at multiple
     //zoom levels
-    priv->missing_tiles = g_hash_table_new (g_str_hash, g_str_equal);
+    priv->missing_tiles = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                                 g_free, NULL);
 
     /* memory cache for most recently used tiles */
     priv->tile_cache = g_hash_table_new_full (g_str_hash, g_str_equal,
@@ -1764,6 +2112,26 @@ osm_gps_map_get_cache_base_dir(OsmGpsMapPrivate *priv)
     if (priv->tile_base_dir)
         return g_strdup(priv->tile_base_dir);
     return osm_gps_map_get_default_cache_directory();
+}
+
+static void
+osm_gps_map_cancel_viewport_tiles (OsmGpsMap *map)
+{
+    OsmGpsMapPrivate *priv = map->priv;
+    GHashTableIter iter;
+    gpointer value;
+
+    g_hash_table_iter_init (&iter, priv->tile_queue);
+    while (g_hash_table_iter_next (&iter, NULL, &value)) {
+        OsmTileQueueEntry *entry = value;
+
+        entry->stale_cancelled = FALSE;
+        entry->requeue = FALSE;
+        if (entry->explicit)
+            continue;
+
+        g_cancellable_cancel (entry->cancellable);
+    }
 }
 
 static void
@@ -1826,6 +2194,8 @@ osm_gps_map_setup(OsmGpsMap *map)
        of the object, and if so, do some extra cleanup */
     if ( priv->is_constructed ) {
         g_debug("Setup called again in map lifetime");
+        osm_gps_map_cancel_viewport_tiles(map);
+
         /* flush the ram cache */
         g_hash_table_remove_all(priv->tile_cache);
 
@@ -1868,33 +2238,41 @@ osm_gps_map_dispose (GObject *object)
 
     priv->is_disposed = TRUE;
 
-    soup_session_abort(priv->soup_session);
-    g_object_unref(priv->soup_session);
+    if (priv->soup_session) {
+        soup_session_abort(priv->soup_session);
+        g_clear_object(&priv->soup_session);
+    }
 
-    g_object_unref(priv->gps_track);
+    g_clear_object(&priv->gps_track);
 
-    g_hash_table_destroy(priv->tile_queue);
-    g_hash_table_destroy(priv->missing_tiles);
-    g_hash_table_destroy(priv->tile_cache);
+    g_clear_pointer(&priv->tile_queue, g_hash_table_destroy);
+    g_clear_pointer(&priv->missing_tiles, g_hash_table_destroy);
+    g_clear_pointer(&priv->tile_cache, g_hash_table_destroy);
 
     /* images and layers contain GObjects which need unreffing, so free here */
     gslist_of_gobjects_free(&priv->images);
     gslist_of_gobjects_free(&priv->layers);
     gslist_of_gobjects_free(&priv->tracks);
 
-    if(priv->pixmap)
+    if(priv->pixmap) {
         cairo_surface_destroy (priv->pixmap);
+        priv->pixmap = NULL;
+    }
 
-    if (priv->null_tile)
+    if (priv->null_tile) {
         g_object_unref (priv->null_tile);
+        priv->null_tile = NULL;
+    }
 
-    if (priv->idle_map_redraw != 0)
+    if (priv->idle_map_redraw != 0) {
         g_source_remove (priv->idle_map_redraw);
+        priv->idle_map_redraw = 0;
+    }
 
     if (priv->drag_expose_source != 0)
         g_source_remove (priv->drag_expose_source);
 
-    g_free(priv->gps);
+    g_clear_pointer(&priv->gps, g_free);
 
 
     G_OBJECT_CLASS (osm_gps_map_parent_class)->dispose (object);
@@ -2129,7 +2507,7 @@ osm_gps_map_get_property (GObject *object, guint prop_id, GValue *value, GParamS
             g_value_set_int(value, priv->map_y);
             break;
         case PROP_TILES_QUEUED:
-            g_value_set_int(value, g_hash_table_size(priv->tile_queue));
+            g_value_set_int(value, priv->tile_queue ? g_hash_table_size(priv->tile_queue) : 0);
             break;
         case PROP_GPS_TRACK_WIDTH: {
             gfloat f;
@@ -2501,9 +2879,11 @@ osm_gps_map_configure (GtkWidget *widget, GdkEventConfigure *event)
     priv->map_x = pixel_x - w/2;
     priv->map_y = pixel_y - h/2;
 
+    g_object_ref (map);
     osm_gps_map_map_redraw(OSM_GPS_MAP(widget));
-
-    g_signal_emit_by_name(widget, "changed");
+    if (!priv->is_disposed)
+        g_signal_emit_by_name(widget, "changed");
+    g_object_unref (map);
 
     return FALSE;
 }
@@ -2549,6 +2929,8 @@ osm_gps_map_class_init (OsmGpsMapClass *klass)
     object_class->get_property = osm_gps_map_get_property;
 
     widget_class = GTK_WIDGET_CLASS (klass);
+    widget_class->map = osm_gps_map_widget_map;
+    widget_class->unmap = osm_gps_map_widget_unmap;
     widget_class->draw = osm_gps_map_draw;
     widget_class->configure_event = osm_gps_map_configure;
     widget_class->button_press_event = osm_gps_map_button_press;
@@ -2970,6 +3352,8 @@ osm_gps_map_download_maps (OsmGpsMap *map, OsmGpsMapPoint *pt1, OsmGpsMapPoint *
 {
     OsmGpsMapPrivate *priv = map->priv;
 
+    g_object_ref(map);
+
     if (pt1 && pt2) {
         gchar *filename;
         int i,j,zoom;
@@ -3007,6 +3391,11 @@ osm_gps_map_download_maps (OsmGpsMap *map, OsmGpsMapPoint *pt1, OsmGpsMapPoint *
                     if (!g_file_test(filename, G_FILE_TEST_EXISTS)) {
                         osm_gps_map_download_tile(map, zoom, i, j, FALSE);
                         num_tiles++;
+                        if (priv->is_disposed) {
+                            g_free(filename);
+                            g_object_unref(map);
+                            return;
+                        }
                     }
                     g_free(filename);
                 }
@@ -3014,12 +3403,17 @@ osm_gps_map_download_maps (OsmGpsMap *map, OsmGpsMapPoint *pt1, OsmGpsMapPoint *
             g_debug("DL @Z:%d = %d tiles", zoom, num_tiles);
         }
     }
+    g_object_unref(map);
 }
 
 static void
-cancel_message (char *key, GCancellable *cancellable, void *userdata)
+cancel_message (char *key, OsmTileQueueEntry *entry, void *userdata)
 {
-    g_cancellable_cancel(cancellable);
+    /* an explicit cancel must not trigger the viewport redraw/retry logic */
+    entry->stale_cancelled = FALSE;
+    entry->requeue = FALSE;
+    entry->explicit = FALSE;
+    g_cancellable_cancel(entry->cancellable);
 }
 
 /**
@@ -3035,7 +3429,9 @@ void
 osm_gps_map_download_cancel_all (OsmGpsMap *map)
 {
     OsmGpsMapPrivate *priv = map->priv;
-    g_hash_table_foreach (priv->tile_queue, (GHFunc)cancel_message, NULL);
+
+    if (priv->tile_queue)
+        g_hash_table_foreach (priv->tile_queue, (GHFunc)cancel_message, NULL);
 }
 
 /**
