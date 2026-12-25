@@ -2812,5 +2812,37 @@ class TestOsmGpsMap(unittest.TestCase):
 			lambda p: p[0] < 50 and p[1] < 50 and p[2] > 200)
 		self.assertIsNotNone(blue)
 
+	def test_corrupt_memory_tile_does_not_critical(self):
+		requests = []
+		server = Soup.Server()
+		def serve(_server, message, _path, _query):
+			requests.append(message.get_uri().to_string())
+			message.set_status(200, "OK")
+			message.set_response("image/png", Soup.MemoryUse.COPY, b"not-a-png")
+		server.add_handler(None, serve)
+		server.listen_local(0, Soup.ServerListenOptions.IPV4_ONLY)
+		self.addCleanup(server.disconnect)
+		uri = server.get_uris()[0].to_string()
+		osm = OsmGpsMap.Map(user_agent="test/0.1",
+				    repo_uri=uri + "#Z/#X/#Y.png",
+				    tile_cache="none://")
+		window = Gtk.OffscreenWindow()
+		self.addCleanup(window.destroy)
+		window.set_default_size(256, 256)
+		window.add(osm)
+		window.show_all()
+		deadline = GLib.get_monotonic_time() + 2000000
+		while (not requests or osm.get_property("tiles-queued")) and GLib.get_monotonic_time() < deadline:
+			Gtk.main_iteration_do(False)
+		self.assertTrue(requests)
+		self.assertEqual(osm.get_property("tiles-queued"), 0)
+		count = len(requests)
+		osm.map_redraw()
+		deadline = GLib.get_monotonic_time() + 200000
+		while GLib.get_monotonic_time() < deadline:
+			Gtk.main_iteration_do(False)
+		self.assertEqual(len(requests), count)
+		self.assertEqual(osm.get_property("tiles-queued"), 0)
+
 if __name__ == "__main__":
 	unittest.main()

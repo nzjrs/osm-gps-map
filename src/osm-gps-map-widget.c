@@ -330,7 +330,7 @@ static gchar    *replace_string(const gchar *src, const gchar *from, const gchar
 static gchar    *replace_map_uri(OsmGpsMap *map, const gchar *uri, int zoom, int x, int y, gboolean random_shard);
 static void     osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, gpointer user_data);
 static void     osm_gps_map_download_tile (OsmGpsMap *map, int zoom, int x, int y, gboolean redraw);
-static void     osm_gps_map_download_tile_full (OsmGpsMap *map, int zoom, int x, int y, gboolean redraw, gboolean explicit, const gchar *selected_uri);
+static void     osm_gps_map_download_tile_full (OsmGpsMap *map, int zoom, int x, int y, gboolean redraw, gboolean explicit);
 static GdkPixbuf* osm_gps_map_render_tile_upscaled (OsmGpsMap *map, GdkPixbuf *tile, int tile_zoom, int zoom, int x, int y);
 
 static void
@@ -815,17 +815,22 @@ osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, 
                 /* parse file directly from memory */
                 if (extension) {
                     loader = gdk_pixbuf_loader_new_with_type (extension+1, NULL);
-                    if (!gdk_pixbuf_loader_write (loader, (unsigned char*)g_bytes_get_data(body, NULL), g_bytes_get_size(body), NULL))
-                    {
-                        g_warning("Error: Decoding of image failed");
+                    if (loader) {
+                        if (!gdk_pixbuf_loader_write (loader, (unsigned char*)g_bytes_get_data(body, NULL), g_bytes_get_size(body), NULL))
+                        {
+                            g_warning("Error: Decoding of image failed");
+                        }
+                        gdk_pixbuf_loader_close(loader, NULL);
+
+                        pixbuf = gdk_pixbuf_loader_get_pixbuf(loader);
+
+                        /* give up loader but keep the pixbuf */
+                        if (pixbuf)
+                            g_object_ref(pixbuf);
+                        g_object_unref(loader);
+                    } else {
+                        g_warning("Error: Unable to create image loader for %s", extension+1);
                     }
-                    gdk_pixbuf_loader_close(loader, NULL);
-
-                    pixbuf = gdk_pixbuf_loader_get_pixbuf(loader);
-
-                    /* give up loader but keep the pixbuf */
-                    g_object_ref(pixbuf);
-                    g_object_unref(loader);
                 } else {
                     g_warning("Error: Unable to determine image file format");
                 }
@@ -843,8 +848,11 @@ osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, 
                 /* NULL-ify dl->filename so that it won't be freed, as
                  * we are using it as a key in the hash table */
                 dl->filename = NULL;
+                osm_gps_map_map_redraw_idle (map);
+            } else {
+                /* Avoid re-requesting an undecodable HTTP 200 tile on every redraw */
+                g_hash_table_insert (priv->missing_tiles, g_strdup (dl->request_uri), NULL);
             }
-            osm_gps_map_map_redraw_idle (map);
         }
         g_hash_table_remove(priv->tile_queue, dl->uri);
         g_object_notify(G_OBJECT(map), "tiles-queued");
@@ -872,7 +880,7 @@ osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, 
             if (requeue)
                 osm_gps_map_download_tile_full (map, requeue_zoom, requeue_x,
                                                 requeue_y, requeue_redraw,
-                                                requeue_explicit, NULL);
+                                                requeue_explicit);
 
             g_object_notify(G_OBJECT(map), "tiles-queued");
 
@@ -904,7 +912,7 @@ osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, 
 
 static void
 osm_gps_map_download_tile_full (OsmGpsMap *map, int zoom, int x, int y,
-                                gboolean redraw, gboolean explicit, const gchar *selected_uri)
+                                gboolean redraw, gboolean explicit)
 {
     SoupMessage *msg;
     OsmGpsMapPrivate *priv = map->priv;
@@ -940,9 +948,7 @@ osm_gps_map_download_tile_full (OsmGpsMap *map, int zoom, int x, int y,
         return;
     }
 
-    dl->request_uri = selected_uri
-        ? g_strdup(selected_uri)
-        : replace_map_uri(map, priv->repo_uri, zoom, x, y, TRUE);
+    dl->request_uri = replace_map_uri(map, priv->repo_uri, zoom, x, y, TRUE);
 
     if (g_hash_table_lookup_extended(priv->missing_tiles, dl->request_uri, NULL, NULL)) {
         g_debug("Tile already downloading (or missing)");
@@ -1012,7 +1018,7 @@ osm_gps_map_download_tile_full (OsmGpsMap *map, int zoom, int x, int y,
 static void
 osm_gps_map_download_tile (OsmGpsMap *map, int zoom, int x, int y, gboolean redraw)
 {
-    osm_gps_map_download_tile_full (map, zoom, x, y, redraw, !redraw, NULL);
+    osm_gps_map_download_tile_full (map, zoom, x, y, redraw, !redraw);
 }
 
 static GdkPixbuf *
