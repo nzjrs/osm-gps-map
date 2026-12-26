@@ -1,5 +1,16 @@
 Changes in master
 =================
+  * Load neighboring tiles while dragging the map instead of waiting for mouse release (Hubert Kowalski)
+  * Cancel off-viewport tile downloads on pan or zoom and fix libsoup-3 tile queue races (Hubert Kowalski)
+  * Cap download_maps tile queuing, reject invalid prefetch bounds, and document OSMF tile usage rules (Hubert Kowalski)
+  * Fix proxy-uri and user-agent properties on libsoup-3 and allow constructing a map with OSM_GPS_MAP_SOURCE_NULL (Hubert Kowalski)
+  * Fix dateline wrapping and midpoint placement for tracks crossing ±180° (Hubert Kowalski)
+  * Stop endlessly retrying undecodable HTTP 200 tiles and guard corrupt tile decoding (Hubert Kowalski)
+  * Disconnect track and polygon signals and cancel active point drags on remove or dispose (Hubert Kowalski)
+  * Fix use-after-free in layer callbacks, drag auto-center dispose races, and point-changed signal marshalling (Hubert Kowalski)
+  * Free removed track points, guard NULL points, and fix initial polygon track leak (Hubert Kowalski)
+  * Destroy the previous map widget when switching URI in examples/mapviewer.py (Hubert Kowalski)
+  * Packager note: OsmGpsMapSource_t inserted OSM_GPS_MAP_SOURCE_OPENTOPOMAP mid-enum in 1.2.1 without a SONAME bump; 1.2.3 keeps the 1.2.1/1.2.2 enum order to preserve ABI for 1.2.1+ binaries, and future sources will only be appended at the end
 
 Changes in 1.2.2
 ================
