@@ -1,5 +1,8 @@
 Changes in master
 =================
+
+Changes in 1.2.3
+================
   * Load neighboring tiles while dragging the map instead of waiting for mouse release (Hubert Kowalski)
   * Cancel off-viewport tile downloads on pan or zoom and fix libsoup-3 tile queue races (Hubert Kowalski)
   * Cap download_maps tile queuing, reject invalid prefetch bounds, and document OSMF tile usage rules (Hubert Kowalski)
