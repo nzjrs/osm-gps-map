@@ -2735,6 +2735,7 @@ _osm_gps_map_polygon_track_changed (OsmGpsMap *map, OsmGpsMapPolygon *poly,
         return;
     poly_track_count_add (priv, old_track, -copies);
     poly_track_count_add (priv, new_track, copies);
+    connect_track_signals (new_track, map);
     if (old_track && !map_references_track (priv, old_track)) {
         cancel_point_drag (priv, old_track);
         disconnect_track_signals (old_track, map);

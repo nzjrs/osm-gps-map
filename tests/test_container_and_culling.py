@@ -3,6 +3,7 @@ import ctypes
 import hashlib
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 
@@ -94,7 +95,11 @@ def _capture_pixbuf(osm, win):
 		ctx = GLib.MainContext.default()
 		deadline = GLib.get_monotonic_time() + 500000
 		while not drawn[0] and GLib.get_monotonic_time() < deadline:
-			ctx.iteration(True)
+			if ctx.pending():
+				ctx.iteration(False)
+			else:
+				GLib.usleep(1000)
+		assert drawn[0], "offscreen draw did not complete before timeout"
 		_flush()
 		return win.get_pixbuf()
 	finally:
@@ -338,12 +343,16 @@ class TestContainersAndCulling(unittest.TestCase):
 			win_big.destroy()
 			_flush()
 
-		# Custom draw_gps_point subclass must still observe the trailing culled image source
-		seen_sources = []
+		# Custom draw_gps_point subclass must observe the trailing culled image source (not earlier onscreen image)
+		seen_rgb = []
 
 		class _SourceCheckingMap(OsmGpsMap.Map):
 			def do_draw_gps_point(self, cr):
-				seen_sources.append(type(cr.get_source()).__name__)
+				src = cr.get_source()
+				surf = src.get_surface()
+				surf.flush()
+				px = int.from_bytes(surf.get_data()[:4], byteorder=sys.byteorder)
+				seen_rgb.append(((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF))
 
 		GObject.type_register(_SourceCheckingMap)
 		sub = _SourceCheckingMap(
@@ -359,11 +368,12 @@ class TestContainersAndCulling(unittest.TestCase):
 		win_sub.show_all()
 		_flush()
 		try:
-			sub.image_add(45.0, 45.0, _solid_pixbuf(0xFF0000FF, size=16))
+			sub.image_add(0.0, 0.0, _solid_pixbuf(0xFF0000FF, size=16))
+			sub.image_add(45.0, 45.0, _solid_pixbuf(0x0000FFFF, size=16))
 			sub.gps_add(0.0, 0.0, 0.0)
 			sub.map_redraw()
-			self.assertTrue(seen_sources)
-			self.assertEqual(seen_sources[-1], "SurfacePattern")
+			self.assertTrue(seen_rgb)
+			self.assertEqual(seen_rgb[-1], (0, 0, 255))
 		finally:
 			win_sub.destroy()
 			_flush()
@@ -528,6 +538,28 @@ class TestContainersAndCulling(unittest.TestCase):
 			motion.x, motion.y = float(sx + 10), float(sy + 10)
 			osm.emit("motion-notify-event", motion)
 			poly_drag.thaw_notify()
+
+			# Frozen A -> B -> A track swap must keep A's point-removed handler connected during drag
+			poly_aba = OsmGpsMap.MapPolygon()
+			poly_aba.set_property("editable", True)
+			track_a = poly_aba.get_track()
+			track_a.add_point(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+			osm.polygon_add(poly_aba)
+			_capture_pixbuf(osm, win)
+			poly_aba.freeze_notify()
+			_g_object_set_pointer(poly_aba, "track", OsmGpsMap.MapTrack())
+			_g_object_set_pointer(poly_aba, "track", track_a)
+			sx, sy = osm.convert_geographic_to_screen(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+			press2 = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
+			press2.button = 1
+			press2.x, press2.y = float(sx), float(sy)
+			osm.emit("button-press-event", press2)
+			track_a.remove_point(0)
+			motion2 = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
+			motion2.state = Gdk.ModifierType.BUTTON1_MASK
+			motion2.x, motion2.y = float(sx + 10), float(sy + 10)
+			osm.emit("motion-notify-event", motion2)
+			poly_aba.thaw_notify()
 
 			# Frozen-notify image pixbuf growth outside viewport must still draw overlapping pixels
 			bg_pb = _capture_pixbuf(osm, win)
