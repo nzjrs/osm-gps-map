@@ -2064,8 +2064,8 @@ class TestOsmGpsMap(unittest.TestCase):
 			return rgb is not None and rgb[0] > 200 and rgb[1] > 200 and rgb[2] > 200
 
 		def is_blended_edge(rgb):
-			# RGBA (177,176,7,97) over red (255,0,0) blends to ~(225,67,3).
-			return rgb is not None and rgb[0] > 190 and 40 <= rgb[1] <= 120 and rgb[2] < 40
+			# RGBA (199,198,36,131) over red (255,0,0) blends to ~(226,102,18).
+			return rgb is not None and rgb[0] > 190 and 60 <= rgb[1] <= 145 and rgb[2] < 50
 
 		def sample_pixels(pred):
 			deadline = GLib.get_monotonic_time() + 1000000
@@ -2082,12 +2082,12 @@ class TestOsmGpsMap(unittest.TestCase):
 				# 24x24 poi.* centered at (sx, sy):
 				# (0,0) -> image (12,12) yellow center,
 				# (-10,-10) -> image (2,2) transparent in png/ico, white in jpg/bmp,
-				# (-2,-10) -> image (10,2) partial alpha in png/ico,
+				# (-8,-4) -> image (4,8) partial alpha (131, ICO AND-bit 0) in png/ico,
 				# (+20,0) -> outside the marker.
 				samples = (
 					self._pixel(pixbuf, int(sx), int(sy)),
 					self._pixel(pixbuf, int(sx - 10), int(sy - 10)),
-					self._pixel(pixbuf, int(sx - 2), int(sy - 10)),
+					self._pixel(pixbuf, int(sx - 8), int(sy - 4)),
 					self._pixel(pixbuf, int(sx + 20), int(sy)),
 				)
 				if pred(*samples):
@@ -2123,7 +2123,7 @@ class TestOsmGpsMap(unittest.TestCase):
 					self.assertTrue(is_yellow(center), f"{filename}: expected yellow center, got {center}")
 					if has_alpha:
 						self.assertTrue(is_red(corner), f"{filename}: expected red transparent pixel (2,2), got {corner}")
-						self.assertTrue(is_blended_edge(edge), f"{filename}: expected alpha-blended pixel (10,2), got {edge}")
+						self.assertTrue(is_blended_edge(edge), f"{filename}: expected alpha-blended pixel (4,8), got {edge}")
 					else:
 						self.assertTrue(is_white(corner), f"{filename}: expected white opaque pixel (2,2), got {corner}")
 					self.assertTrue(is_red(outside), f"{filename}: expected red outside marker, got {outside}")
@@ -2137,6 +2137,7 @@ class TestOsmGpsMap(unittest.TestCase):
 				finally:
 					if not removed:
 						osm.image_remove(im)
+						sample_pixels(lambda c, k, e, o: is_red(c) and is_red(k))
 
 	def test_track(self):
 		track = OsmGpsMap.MapTrack()
