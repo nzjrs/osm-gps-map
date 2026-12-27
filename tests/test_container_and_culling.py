@@ -544,6 +544,7 @@ class TestContainersAndCulling(unittest.TestCase):
 			poly_aba.set_property("editable", True)
 			track_a = poly_aba.get_track()
 			track_a.add_point(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+			track_a.add_point(OsmGpsMap.MapPoint.new_degrees(1.0, 1.0))
 			osm.polygon_add(poly_aba)
 			_capture_pixbuf(osm, win)
 			poly_aba.freeze_notify()
@@ -554,11 +555,22 @@ class TestContainersAndCulling(unittest.TestCase):
 			press2.button = 1
 			press2.x, press2.y = float(sx), float(sy)
 			osm.emit("button-press-event", press2)
+			motion_start = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
+			motion_start.state = Gdk.ModifierType.BUTTON1_MASK
+			motion_start.x, motion_start.y = float(sx + 20), float(sy + 20)
+			osm.emit("motion-notify-event", motion_start)
+			moved = track_a.get_point(0)
+			self.assertNotAlmostEqual(moved.rlat, 0.0, places=4)
+			self.assertNotAlmostEqual(moved.rlon, 0.0, places=4)
+			kept_before = track_a.get_point(1)
 			track_a.remove_point(0)
-			motion2 = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
-			motion2.state = Gdk.ModifierType.BUTTON1_MASK
-			motion2.x, motion2.y = float(sx + 10), float(sy + 10)
-			osm.emit("motion-notify-event", motion2)
+			motion_after = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
+			motion_after.state = Gdk.ModifierType.BUTTON1_MASK
+			motion_after.x, motion_after.y = float(sx + 40), float(sy + 40)
+			osm.emit("motion-notify-event", motion_after)
+			kept_after = track_a.get_point(0)
+			self.assertAlmostEqual(kept_after.rlat, kept_before.rlat, places=6)
+			self.assertAlmostEqual(kept_after.rlon, kept_before.rlon, places=6)
 			poly_aba.thaw_notify()
 
 			# Frozen-notify image pixbuf growth outside viewport must still draw overlapping pixels

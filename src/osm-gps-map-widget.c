@@ -283,6 +283,7 @@ struct _OsmGpsMapPrivate
     guint clicked_point_editable : 1;
     guint images_dirty : 1;
     guint osmf_expiry_warned : 1;
+    guint is_osmf_known : 1;
     guint is_osmf : 1;
 };
 
@@ -446,18 +447,24 @@ osm_gps_map_effective_tile_cache_expiry (OsmGpsMap *map)
     if (expiry == 0)
         return 0;
 
-    if (expiry < OSMF_MIN_TILE_CACHE_EXPIRY && priv->is_osmf) {
-        const char *debug_env = g_getenv ("OSMGPSMAP_DEBUG_TILE_EXPIRY");
-        if (debug_env && g_strcmp0 (debug_env, "1") == 0)
-            return expiry;
-
-        if (!priv->osmf_expiry_warned) {
-            g_warning ("Clamping tile-cache-expiry from %u to %u seconds (7 days) "
-                       "for tile.openstreetmap.org per OSMF tile usage policy",
-                       expiry, OSMF_MIN_TILE_CACHE_EXPIRY);
-            priv->osmf_expiry_warned = TRUE;
+    if (expiry < OSMF_MIN_TILE_CACHE_EXPIRY) {
+        if (!priv->is_osmf_known) {
+            priv->is_osmf = osm_gps_map_uri_is_osmf_tiles (map, priv->repo_uri);
+            priv->is_osmf_known = TRUE;
         }
-        return OSMF_MIN_TILE_CACHE_EXPIRY;
+        if (priv->is_osmf) {
+            const char *debug_env = g_getenv ("OSMGPSMAP_DEBUG_TILE_EXPIRY");
+            if (debug_env && g_strcmp0 (debug_env, "1") == 0)
+                return expiry;
+
+            if (!priv->osmf_expiry_warned) {
+                g_warning ("Clamping tile-cache-expiry from %u to %u seconds (7 days) "
+                           "for tile.openstreetmap.org per OSMF tile usage policy",
+                           expiry, OSMF_MIN_TILE_CACHE_EXPIRY);
+                priv->osmf_expiry_warned = TRUE;
+            }
+            return OSMF_MIN_TILE_CACHE_EXPIRY;
+        }
     }
 
     return expiry;
@@ -2910,7 +2917,8 @@ osm_gps_map_setup(OsmGpsMap *map)
     }
     /* parse the source uri */
     inspect_map_uri(priv);
-    priv->is_osmf = osm_gps_map_uri_is_osmf_tiles (map, priv->repo_uri);
+    priv->is_osmf_known = FALSE;
+    priv->is_osmf = FALSE;
     priv->osmf_expiry_warned = FALSE;
 
     /* setup the tile cache */
