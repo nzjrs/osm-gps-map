@@ -201,7 +201,6 @@ struct _OsmGpsMapPrivate
     int uri_format;
 
     //gps tracking state
-    GSList *trip_history;
     float gps_heading;
 
     OsmGpsMapPoint *gps;
@@ -209,9 +208,14 @@ struct _OsmGpsMapPrivate
     gboolean gps_track_used;
 
     //additional images or tracks added to the map
-    GSList *tracks;
+    GQueue tracks;
     GQueue images;
-    GSList *polygons;
+    GQueue polygons;
+    GHashTable *image_links;
+    GHashTable *track_links;
+    GHashTable *poly_links;
+    GHashTable *poly_track_counts;
+    GHashTable *connected_tracks;
 
     //Used for storing the joined tiles
     cairo_surface_t *pixmap;
@@ -220,7 +224,9 @@ struct _OsmGpsMapPrivate
     GdkPixbuf *null_tile;
 
     //A list of OsmGpsMapLayer* layers, such as the OSD
-    GSList *layers;
+    GQueue layers;
+    guint layers_gen;
+    int max_image_pad;
 
     //For tracking click and drag
     int drag_counter;
@@ -272,6 +278,8 @@ struct _OsmGpsMapPrivate
     guint clicked_point_editable : 1;
     guint images_dirty : 1;
     guint osmf_expiry_warned : 1;
+    guint is_osmf : 1;
+    guint poly_tracks_dirty : 1;
 };
 
 typedef struct
@@ -435,8 +443,7 @@ osm_gps_map_effective_tile_cache_expiry (OsmGpsMap *map)
     if (expiry == 0)
         return 0;
 
-    if (expiry < OSMF_MIN_TILE_CACHE_EXPIRY &&
-        osm_gps_map_uri_is_osmf_tiles (map, priv->repo_uri)) {
+    if (expiry < OSMF_MIN_TILE_CACHE_EXPIRY && priv->is_osmf) {
         const char *debug_env = g_getenv ("OSMGPSMAP_DEBUG_TILE_EXPIRY");
         if (debug_env && g_strcmp0 (debug_env, "1") == 0)
             return expiry;
@@ -860,35 +867,43 @@ osm_gps_map_get_scale_at_point(int zoom, float rlat, float rlon)
     return cos(rlat) * M_PI * OSM_EQ_RADIUS / (1<<(7+zoom));
 }
 
-static GSList *
-gslist_remove_one_gobject(GSList **list, GObject *gobj)
+static GList *
+layers_snapshot (OsmGpsMapPrivate *priv)
 {
-    GSList *data = g_slist_find(*list, gobj);
-    if (data) {
-        g_object_unref(gobj);
-        *list = g_slist_delete_link(*list, data);
-    }
-    return data;
+    return g_list_copy_deep (priv->layers.head, (GCopyFunc)g_object_ref, NULL);
 }
 
-static void
-gslist_of_gobjects_free(GSList **list)
+static inline void
+queue_index_add (GQueue *q, GHashTable *links, gpointer item)
 {
-    if (list) {
-        g_slist_foreach(*list, (GFunc) g_object_unref, NULL);
-        g_slist_free(*list);
-        *list = NULL;
-    }
+    g_queue_push_tail (q, item);
+    if (links)
+        g_hash_table_insert (links, item,
+                             g_hash_table_contains (links, item) ? GINT_TO_POINTER (1) : q->tail);
 }
 
-static void
-gslist_of_data_free (GSList **list)
+static gboolean
+queue_index_remove (GQueue *q, GHashTable *links, gpointer item, gboolean *still_present)
 {
-    if (list) {
-        g_slist_foreach(*list, (GFunc) g_free, NULL);
-        g_slist_free(*list);
-        *list = NULL;
+    GList *link = links ? g_hash_table_lookup (links, item) : NULL;
+    gboolean dup = (link == GINT_TO_POINTER (1));
+    if (!link)
+        return FALSE;
+    if (dup) {
+        link = g_queue_find (q, item);
+        if (!link) {
+            g_hash_table_remove (links, item);
+            return FALSE;
+        }
     }
+    g_queue_delete_link (q, link);
+    if (!dup || !g_queue_find (q, item)) {
+        g_hash_table_remove (links, item);
+        if (still_present) *still_present = FALSE;
+    } else if (still_present) {
+        *still_present = TRUE;
+    }
+    return TRUE;
 }
 
 static void
@@ -1022,9 +1037,9 @@ osm_gps_map_print_images (OsmGpsMap *map, cairo_t *cr)
 {
     GList *list;
     GtkAllocation allocation;
-    int min_x = 0,min_y = 0,max_x = 0,max_y = 0;
-    int map_y0;
+    int map_y0, pad, view_w, view_h;
     gint64 map_x0, center_x, world_px;
+    float max_rlat, min_rlat;
     OsmGpsMapPrivate *priv = map->priv;
 
     if (priv->images_dirty) {
@@ -1037,36 +1052,26 @@ osm_gps_map_print_images (OsmGpsMap *map, cairo_t *cr)
     map_x0 = (gint64)priv->map_x - EXTRA_BORDER;
     map_y0 = priv->map_y - EXTRA_BORDER;
     center_x = (gint64)allocation.width / 2 + EXTRA_BORDER;
+    view_w = allocation.width + EXTRA_BORDER * 2;
+    view_h = allocation.height + EXTRA_BORDER * 2;
+    pad = priv->max_image_pad;
+    max_rlat = (pad >= 0) ? pixel2lat (priv->map_zoom, map_y0 - pad - 2) : G_MAXFLOAT;
+    min_rlat = (pad >= 0) ? pixel2lat (priv->map_zoom, map_y0 + view_h + pad + 2) : -G_MAXFLOAT;
 
-    for(list = priv->images.head; list != NULL; list = list->next)
-    {
+    for (list = priv->images.head; list != NULL; list = list->next) {
         GdkRectangle loc;
-        OsmGpsMapImage *im = OSM_GPS_MAP_IMAGE(list->data);
-        const OsmGpsMapPoint *pt = osm_gps_map_image_get_point(im);
+        OsmGpsMapImage *im = (OsmGpsMapImage *)list->data;
+        const OsmGpsMapPoint *pt = osm_gps_map_image_get_point (im);
 
-        if (!pt)
+        if (!pt || pt->rlat > max_rlat || pt->rlat < min_rlat)
             continue;
 
-        /* pixel_x,y, offsets */
         loc.x = (int)osm_gps_map_lon_to_screen_x (map, pt->rlon, map_x0, center_x, world_px);
-        loc.y = lat2pixel(priv->map_zoom, pt->rlat) - map_y0;
-
-        osm_gps_map_image_draw (
-                         im,
-                         cr,
-                         &loc);
-
-        max_x = MAX(loc.x + loc.width, max_x);
-        min_x = MIN(loc.x - loc.width, min_x);
-        max_y = MAX(loc.y + loc.height, max_y);
-        min_y = MIN(loc.y - loc.height, min_y);
+        if (pad >= 0 && (loc.x < -pad || loc.x > view_w + pad))
+            continue;
+        loc.y = lat2pixel (priv->map_zoom, pt->rlat) - map_y0;
+        osm_gps_map_image_draw (im, cr, &loc);
     }
-
-    gtk_widget_queue_draw_area (
-                                GTK_WIDGET(map),
-                                min_x + EXTRA_BORDER, min_y + EXTRA_BORDER,
-                                max_x + EXTRA_BORDER, max_y + EXTRA_BORDER);
-
 }
 
 static void
@@ -1743,13 +1748,13 @@ osm_gps_map_print_track (OsmGpsMap *map, OsmGpsMapTrack *track, cairo_t *cr)
     OsmGpsMapPoint *highlight_point;
     GtkAllocation allocation;
     int x,y;
-    int min_x = 0,min_y = 0,max_x = 0,max_y = 0;
     gfloat lw, alpha;
     int map_y0;
     gint64 map_x0, center_x, world_px, seam_left, seam_right;
     gint64 last_x = 0;
     int last_y = 0;
     float last_lon = 0.0f;
+    double pad, view_w, view_h;
     GdkRGBA color, highlight_color;
 
     g_object_get (track,
@@ -1781,10 +1786,30 @@ osm_gps_map_print_track (OsmGpsMap *map, OsmGpsMapTrack *track, cairo_t *cr)
     center_x = (gint64)allocation.width / 2 + EXTRA_BORDER;
     seam_left = center_x - world_px / 2;
     seam_right = center_x + world_px / 2;
+    pad = lw + DOT_RADIUS + 2.0;
+    view_w = allocation.width + EXTRA_BORDER * 2;
+    view_h = allocation.height + EXTRA_BORDER * 2;
+    float max_rlat = pixel2lat (priv->map_zoom, map_y0 - (int)ceil (pad) - 2);
+    float min_rlat = pixel2lat (priv->map_zoom, map_y0 + (int)ceil (view_h + pad) + 2);
+    int last_yzone = 0;
+    OsmGpsMapPoint *prev_tp = NULL;
 
     for(pt = points; pt != NULL; pt = pt->next)
     {
         OsmGpsMapPoint *tp = pt->data;
+        int yzone = (tp->rlat > max_rlat) ? 1 : (tp->rlat < min_rlat) ? -1 : 0;
+        if (yzone != 0 && (pt == points || yzone == last_yzone)) {
+            prev_tp = tp;
+            last_yzone = yzone;
+            continue;
+        }
+        if (prev_tp != NULL) {
+            last_x = osm_gps_map_lon_to_screen_x (map, prev_tp->rlon, map_x0, center_x, world_px);
+            last_y = lat2pixel (priv->map_zoom, prev_tp->rlat) - map_y0;
+            last_lon = prev_tp->rlon;
+            prev_tp = NULL;
+        }
+
         gint64 sx = osm_gps_map_lon_to_screen_x (map, tp->rlon, map_x0, center_x, world_px);
 
         x = (int)sx;
@@ -1793,115 +1818,123 @@ osm_gps_map_print_track (OsmGpsMap *map, OsmGpsMapTrack *track, cairo_t *cr)
         /* first time through loop */
         if (pt == points)
         {
-            cairo_move_to(cr, x, y);
+            if (x >= -pad && x <= view_w + pad && y >= -pad && y <= view_h + pad) {
+                cairo_move_to(cr, x, y);
+                cairo_line_to(cr, x, y);
+                cairo_stroke(cr);
+            }
         }
         else if (llabs (sx - last_x) > world_px / 2)
         {
             /* Segment crosses the anti-center seam: split at seam_left / seam_right. */
-            int interm_y;
-            gint64 dx;
-            if (last_x > sx)
-            {
-                dx = (sx + world_px) - last_x;
-                if (dx == 0)
-                    interm_y = (last_y + y) / 2;
-                else
-                    interm_y = (int)(last_y + (double)(y - last_y) / (double)dx * (double)(seam_right - last_x));
-                cairo_line_to(cr, (double)seam_right, interm_y);
-                cairo_stroke(cr);
-                cairo_move_to(cr, (double)seam_left, interm_y);
-            }
-            else
-            {
-                dx = (sx - world_px) - last_x;
-                if (dx == 0)
-                    interm_y = (last_y + y) / 2;
-                else
-                    interm_y = (int)(last_y + (double)(y - last_y) / (double)dx * (double)(seam_left - last_x));
-                cairo_line_to(cr, (double)seam_left, interm_y);
-                cairo_stroke(cr);
-                cairo_move_to(cr, (double)seam_right, interm_y);
-            }
-            max_x = MAX((int)seam_right, max_x);
-            min_x = MIN((int)seam_left, min_x);
+            gint64 seam_a = (last_x > sx) ? seam_right : seam_left;
+            gint64 seam_b = (last_x > sx) ? seam_left : seam_right;
+            gint64 dx = (last_x > sx) ? ((sx + world_px) - last_x) : ((sx - world_px) - last_x);
+            int interm_y = (dx == 0) ? (last_y + y) / 2
+                : (int)(last_y + (double)(y - last_y) / (double)dx * (double)(seam_a - last_x));
+            cairo_move_to(cr, (double)last_x, last_y);
+            cairo_line_to(cr, (double)seam_a, interm_y);
+            cairo_stroke(cr);
+            cairo_move_to(cr, (double)seam_b, interm_y);
+            cairo_line_to(cr, x, y);
+            cairo_stroke(cr);
+        }
+        else if (!((last_x < -pad && x < -pad) || (last_x > view_w + pad && x > view_w + pad) ||
+                   (last_y < -pad && y < -pad) || (last_y > view_h + pad && y > view_h + pad)))
+        {
+            cairo_move_to(cr, (double)last_x, last_y);
+            cairo_line_to(cr, x, y);
+            cairo_stroke(cr);
         }
 
-        cairo_line_to(cr, x, y);
-        cairo_stroke(cr);
         if(path_editable || path_clickable || tp == highlight_point)
         {
-            if(tp == highlight_point)
-            {
-                cairo_set_source_rgba (cr, highlight_color.red, highlight_color.green, highlight_color.blue, highlight_color.alpha);
-                cairo_arc (cr, x, y, DOT_RADIUS, 0.0, 2 * M_PI);
-                cairo_stroke(cr);
-                cairo_set_source_rgba (cr, color.red, color.green, color.blue, alpha);
-            }
-            else
-            {
-                cairo_arc (cr, x, y, DOT_RADIUS, 0.0, 2 * M_PI);
-                cairo_stroke(cr);
+            if (x >= -pad && x <= view_w + pad && y >= -pad && y <= view_h + pad) {
+                if(tp == highlight_point)
+                {
+                    cairo_set_source_rgba (cr, highlight_color.red, highlight_color.green, highlight_color.blue, highlight_color.alpha);
+                    cairo_arc (cr, x, y, DOT_RADIUS, 0.0, 2 * M_PI);
+                    cairo_stroke(cr);
+                    cairo_set_source_rgba (cr, color.red, color.green, color.blue, alpha);
+                }
+                else
+                {
+                    cairo_arc (cr, x, y, DOT_RADIUS, 0.0, 2 * M_PI);
+                    cairo_stroke(cr);
+                }
             }
 
             /* This draws the breaker point, do this only when the track is editable. */
             if(pt != points && path_editable)
             {
-                gint64 mid_x;
-                if (fabs((double)tp->rlon - (double)last_lon) > (double)(float)M_PI) {
-                    float midpoint_lon = (tp->rlon + last_lon) / 2.0f;
-                    midpoint_lon += (midpoint_lon > 0 ||
-                                     (midpoint_lon == 0 && priv->center_rlon < 0)) ? -M_PI : M_PI;
-                    mid_x = osm_gps_map_lon_to_screen_x (map, midpoint_lon, map_x0, center_x, world_px);
-                } else {
-                    gint64 mid_unwrapped = last_x + wrap_dx_i64 (sx - last_x, world_px) / 2;
-                    mid_x = center_x + wrap_dx_i64 (mid_unwrapped - center_x, world_px);
+                double mid_y = (last_y + y) / 2.0;
+                if (mid_y >= -pad && mid_y <= view_h + pad) {
+                    gint64 mid_x;
+                    if (fabs((double)tp->rlon - (double)last_lon) > (double)(float)M_PI) {
+                        float midpoint_lon = (tp->rlon + last_lon) / 2.0f;
+                        midpoint_lon += (midpoint_lon > 0 ||
+                                         (midpoint_lon == 0 && priv->center_rlon < 0)) ? -M_PI : M_PI;
+                        mid_x = osm_gps_map_lon_to_screen_x (map, midpoint_lon, map_x0, center_x, world_px);
+                    } else {
+                        gint64 mid_unwrapped = last_x + wrap_dx_i64 (sx - last_x, world_px) / 2;
+                        mid_x = center_x + wrap_dx_i64 (mid_unwrapped - center_x, world_px);
+                    }
+                    if (mid_x >= -pad && mid_x <= view_w + pad) {
+                        cairo_set_source_rgba (cr, color.red, color.green, color.blue, alpha*0.75);
+                        cairo_arc(cr, (double)mid_x, mid_y, DOT_RADIUS, 0.0, 2*M_PI);
+                        cairo_stroke(cr);
+                        cairo_set_source_rgba (cr, color.red, color.green, color.blue, alpha);
+                    }
                 }
-                cairo_set_source_rgba (cr, color.red, color.green, color.blue, alpha*0.75);
-                cairo_arc(cr, (double)mid_x, (last_y+y)/2.0, DOT_RADIUS, 0.0, 2*M_PI);
-                cairo_stroke(cr);
-                cairo_set_source_rgba (cr, color.red, color.green, color.blue, alpha);
             }
         }
-
-        cairo_move_to(cr, x, y);
-
-        max_x = MAX(x,max_x);
-        min_x = MIN(x,min_x);
-        max_y = MAX(y,max_y);
-        min_y = MIN(y,min_y);
 
         last_x = sx;
         last_y = y;
         last_lon = tp->rlon;
+        last_yzone = yzone;
     }
-    cairo_stroke(cr);
-
-    gtk_widget_queue_draw_area (
-        GTK_WIDGET(map),
-        min_x - lw,
-        min_y - lw,
-        max_x + (lw * 2),
-        max_y + (lw * 2));
 }
 
 /* Prints the gps trip history, and any other tracks */
 static void
 osm_gps_map_print_tracks (OsmGpsMap *map, cairo_t *cr)
 {
-    GSList *tmp;
+    GList *tmp;
     OsmGpsMapPrivate *priv = map->priv;
 
     if (priv->trip_history_show_enabled) {
         osm_gps_map_print_track (map, priv->gps_track, cr);
     }
 
-    if (priv->tracks) {
-        tmp = priv->tracks;
-        while (tmp != NULL) {
-            osm_gps_map_print_track (map, OSM_GPS_MAP_TRACK(tmp->data), cr);
-            tmp = g_slist_next(tmp);
+    for (tmp = priv->tracks.head; tmp != NULL; tmp = tmp->next)
+        osm_gps_map_print_track (map, OSM_GPS_MAP_TRACK(tmp->data), cr);
+}
+
+static void
+polygon_build_path (OsmGpsMapPrivate *priv, cairo_t *cr, GSList *points,
+                    gint64 map_x0_64, int map_y0, gint64 world_px, gint64 shift_x,
+                    gint64 *first_x_out, int *first_y_out)
+{
+    gint64 prev_px = 0, first_x = 0;
+    int first_y = 0;
+    for (GSList *pt = points; pt != NULL; pt = pt->next) {
+        OsmGpsMapPoint *tp = pt->data;
+        gint64 px = (gint64)lon2pixel (priv->map_zoom, tp->rlon);
+        px = (pt == points) ? px : (prev_px + wrap_dx_i64 (px - prev_px, world_px));
+        prev_px = px;
+        int x = (int)(px - map_x0_64 + shift_x);
+        int y = lat2pixel (priv->map_zoom, tp->rlat) - map_y0;
+        if (pt == points) {
+            cairo_move_to (cr, x, y);
+            first_x = x;
+            first_y = y;
         }
+        cairo_line_to (cr, x, y);
     }
+    cairo_line_to (cr, first_x, first_y);
+    if (first_x_out) *first_x_out = first_x;
+    if (first_y_out) *first_y_out = first_y;
 }
 
 static void
@@ -1911,10 +1944,9 @@ osm_gps_map_print_polygon (OsmGpsMap *map, OsmGpsMapPolygon *poly, cairo_t *cr)
 
     GSList *pt,*points;
     OsmGpsMapPoint *highlight_point = NULL;
-    int x,y;
-    int min_x = 0,min_y = 0,max_x = 0,max_y = 0;
+    int y;
     gfloat lw, alpha;
-    int map_x0, map_y0;
+    int map_y0;
     GdkRGBA color, highlight_color;
     gfloat shade_alpha;
 
@@ -1955,52 +1987,30 @@ osm_gps_map_print_polygon (OsmGpsMap *map, OsmGpsMapPolygon *poly, cairo_t *cr)
     gint64 center_x, shift_x;
     gint64 prev_px = 0, first_x = 0, last_x = 0;
     int first_y = 0, last_y = 0;
+    gboolean draw_dots = (path_editable || path_clickable || highlight_point != NULL);
 
     gtk_widget_get_allocation (GTK_WIDGET (map), &allocation);
     map_y0 = priv->map_y - EXTRA_BORDER;
     center_x = (gint64)allocation.width / 2 + EXTRA_BORDER;
     shift_x = osm_gps_map_polygon_shift_x (map, points, map_x0_64, center_x, world_px);
 
-    cairo_set_source_rgba (cr, color.red, color.green, color.blue, alpha);
-    for(pt = points; pt != NULL; pt = pt->next)
-    {
-        OsmGpsMapPoint *tp = pt->data;
-        gint64 px = (gint64)lon2pixel(priv->map_zoom, tp->rlon);
-        if (pt == points)
-            prev_px = px;
-        else {
-            px = prev_px + wrap_dx_i64 (px - prev_px, world_px);
-            prev_px = px;
-        }
-        x = (int)(px - map_x0_64 + shift_x);
-        y = lat2pixel(priv->map_zoom, tp->rlat) - map_y0;
-
-        /* first time through loop */
-        if (pt == points)
-        {
-            cairo_move_to(cr, x, y);
-            first_x = x; first_y = y;
-        }
-
-        cairo_line_to(cr, x, y);
+    polygon_build_path (priv, cr, points, map_x0_64, map_y0, world_px, shift_x, &first_x, &first_y);
+    if (poly_shaded && !draw_dots) {
+        cairo_stroke_preserve (cr);
+        cairo_set_source_rgba (cr, color.red, color.green, color.blue, shade_alpha);
+        cairo_fill (cr);
+        return;
     }
-    //close off polygon
-    cairo_line_to(cr, first_x, first_y);
-    cairo_stroke(cr);
+    cairo_stroke (cr);
 
-    if(path_editable || path_clickable || highlight_point != NULL)
+    if (draw_dots)
     {
-        prev_px = 0;
         for(pt = points; pt != NULL; pt = pt->next)
         {
             OsmGpsMapPoint *tp = pt->data;
             gint64 px = (gint64)lon2pixel(priv->map_zoom, tp->rlon);
-            if (pt == points)
-                prev_px = px;
-            else {
-                px = prev_px + wrap_dx_i64 (px - prev_px, world_px);
-                prev_px = px;
-            }
+            px = (pt == points) ? px : (prev_px + wrap_dx_i64 (px - prev_px, world_px));
+            prev_px = px;
             gint64 vx = px - map_x0_64 + shift_x;
             y = lat2pixel(priv->map_zoom, tp->rlat) - map_y0;
 
@@ -2037,62 +2047,22 @@ osm_gps_map_print_polygon (OsmGpsMap *map, OsmGpsMapPolygon *poly, cairo_t *cr)
         cairo_set_source_rgba (cr, color.red, color.green, color.blue, alpha);
     }
 
-    if(poly_shaded)
+    if (poly_shaded)
     {
         cairo_set_source_rgba (cr, color.red, color.green, color.blue, shade_alpha);
-        first_x = 0;
-        first_y = 0;
-        prev_px = 0;
-        for(pt = points; pt != NULL; pt = pt->next)
-        {
-            OsmGpsMapPoint *tp = pt->data;
-            gint64 px = (gint64)lon2pixel(priv->map_zoom, tp->rlon);
-            if (pt == points)
-                prev_px = px;
-            else {
-                px = prev_px + wrap_dx_i64 (px - prev_px, world_px);
-                prev_px = px;
-            }
-            x = (int)(px - map_x0_64 + shift_x);
-            y = lat2pixel(priv->map_zoom, tp->rlat) - map_y0;
-
-            /* first time through loop */
-            if (pt == points)
-            {
-                cairo_move_to(cr, x, y);
-                first_x = x; first_y = y;
-            }
-
-            cairo_line_to(cr, x, y);
-        }
-        //close off polygon
-        cairo_line_to(cr, first_x, first_y);
-        cairo_fill(cr);
+        polygon_build_path (priv, cr, points, map_x0_64, map_y0, world_px, shift_x, NULL, NULL);
+        cairo_fill (cr);
     }
-    (void)map_x0;
-
-    gtk_widget_queue_draw_area (
-        GTK_WIDGET(map),
-        min_x - lw,
-        min_y - lw,
-        max_x + (lw * 2),
-        max_y + (lw * 2));
-
 }
 
 static void
 osm_gps_map_print_polygons (OsmGpsMap *map, cairo_t* cr)
 {
-    GSList *tmp;
+    GList *tmp;
     OsmGpsMapPrivate *priv = map->priv;
 
-    if (priv->polygons) {
-        tmp = priv->polygons;
-        while (tmp != NULL) {
-            osm_gps_map_print_polygon (map, OSM_GPS_MAP_POLYGON(tmp->data), cr);
-            tmp = g_slist_next(tmp);
-        }
-    }
+    for (tmp = priv->polygons.head; tmp != NULL; tmp = tmp->next)
+        osm_gps_map_print_polygon (map, OSM_GPS_MAP_POLYGON(tmp->data), cr);
 }
 
 
@@ -2119,19 +2089,16 @@ static gboolean
 osm_gps_map_layers_busy (OsmGpsMap *map)
 {
     OsmGpsMapPrivate *priv = map->priv;
-    GSList *layers = g_slist_copy (priv->layers);
-    GSList *list;
-    GSList *current;
+    GList *layers = layers_snapshot (priv);
+    GList *list, *current;
+    guint gen = priv->layers_gen;
     gboolean busy = FALSE;
     gboolean mapped = gtk_widget_get_mapped (GTK_WIDGET (map));
-
-    for (list = layers; list != NULL; list = list->next)
-        g_object_ref (list->data);
 
     for (list = layers; list != NULL; list = list->next) {
         gboolean now_mapped;
 
-        if (!g_slist_find (priv->layers, list->data))
+        if (priv->layers_gen != gen && !g_queue_find (&priv->layers, list->data))
             continue;
         busy = osm_gps_map_layer_busy (list->data);
         if (priv->is_disposed)
@@ -2140,20 +2107,22 @@ osm_gps_map_layers_busy (OsmGpsMap *map)
         if (mapped && !now_mapped)
             break;
         mapped = now_mapped;
-        if (busy && g_slist_find (priv->layers, list->data))
+        if (busy && (priv->layers_gen == gen || g_queue_find (&priv->layers, list->data)))
             break;
         busy = FALSE;
-        for (current = priv->layers; current != NULL; current = current->next) {
-            if (!g_slist_find (layers, current->data)) {
-                busy = TRUE;
-                break;
+        if (priv->layers_gen != gen) {
+            for (current = priv->layers.head; current != NULL; current = current->next) {
+                if (!g_list_find (layers, current->data)) {
+                    busy = TRUE;
+                    break;
+                }
             }
+            if (busy)
+                break;
         }
-        if (busy)
-            break;
     }
 
-    gslist_of_gobjects_free (&layers);
+    g_list_free_full (layers, g_object_unref);
     return busy;
 }
 
@@ -2328,15 +2297,14 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
         mapped = now_mapped;
     }
 
-    if (priv->layers) {
-        GSList *layers = g_slist_copy (priv->layers);
-        GSList *list;
+    if (priv->layers.head) {
+        GList *layers = layers_snapshot (priv);
+        GList *list;
+        guint gen = priv->layers_gen;
         gboolean hidden = FALSE;
 
-        for (list = layers; list != NULL; list = list->next)
-            g_object_ref (list->data);
         for (list = layers; list != NULL; list = list->next) {
-            if (!g_slist_find (priv->layers, list->data))
+            if (priv->layers_gen != gen && !g_queue_find (&priv->layers, list->data))
                 continue;
             osm_gps_map_layer_render (list->data, map);
             if (priv->is_disposed)
@@ -2348,15 +2316,15 @@ osm_gps_map_map_redraw (OsmGpsMap *map)
             }
             mapped = now_mapped;
         }
-        if (!priv->is_disposed && !hidden) {
-            for (list = priv->layers; list != NULL; list = list->next) {
-                if (!g_slist_find (layers, list->data)) {
+        if (!priv->is_disposed && !hidden && priv->layers_gen != gen) {
+            for (list = priv->layers.head; list != NULL; list = list->next) {
+                if (!g_list_find (layers, list->data)) {
                     osm_gps_map_map_redraw_idle (map);
                     break;
                 }
             }
         }
-        gslist_of_gobjects_free (&layers);
+        g_list_free_full (layers, g_object_unref);
         if (priv->is_disposed) {
             cairo_destroy (cr);
             g_object_unref (map);
@@ -2613,13 +2581,24 @@ map_references_track (OsmGpsMapPrivate *priv, OsmGpsMapTrack *track)
 {
     if (!track)
         return FALSE;
-    if (priv->gps_track == track || g_slist_find (priv->tracks, track))
+    if (priv->gps_track == track ||
+        (priv->track_links && g_hash_table_contains (priv->track_links, track)))
         return TRUE;
-    for (GSList *l = priv->polygons; l != NULL; l = l->next) {
+    if (!priv->poly_tracks_dirty)
+        return priv->poly_track_counts && g_hash_table_contains (priv->poly_track_counts, track);
+    for (GList *l = priv->polygons.head; l != NULL; l = l->next) {
         if (osm_gps_map_polygon_get_track (l->data) == track)
             return TRUE;
     }
     return FALSE;
+}
+
+static void
+on_track_finalized (gpointer data, GObject *where_the_object_was)
+{
+    OsmGpsMapPrivate *priv = OSM_GPS_MAP (data)->priv;
+    if (priv->connected_tracks)
+        g_hash_table_remove (priv->connected_tracks, where_the_object_was);
 }
 
 static void
@@ -2673,31 +2652,32 @@ on_track_point_removed (OsmGpsMapTrack *track, int pos, OsmGpsMap *map)
 }
 
 static void
-disconnect_track_signals (OsmGpsMapTrack *track, OsmGpsMap *map)
+track_disconnect_raw (gpointer track, OsmGpsMap *map)
 {
-    if (!track)
-        return;
+    g_object_weak_unref (G_OBJECT (track), on_track_finalized, map);
     g_signal_handlers_disconnect_by_func (track, G_CALLBACK (on_gps_point_added), map);
     g_signal_handlers_disconnect_by_func (track, G_CALLBACK (on_track_changed), map);
     g_signal_handlers_disconnect_by_func (track, G_CALLBACK (on_track_point_removed), map);
 }
 
 static void
+disconnect_track_signals (OsmGpsMapTrack *track, OsmGpsMap *map)
+{
+    OsmGpsMapPrivate *priv = map->priv;
+    if (track && priv->connected_tracks && g_hash_table_remove (priv->connected_tracks, track))
+        track_disconnect_raw (track, map);
+}
+
+static void
 connect_track_signals (OsmGpsMapTrack *track, OsmGpsMap *map)
 {
-    if (!track)
+    OsmGpsMapPrivate *priv = map->priv;
+    if (!track || !priv->connected_tracks || !g_hash_table_add (priv->connected_tracks, track))
         return;
-    if (g_signal_handler_find (track,
-                               G_SIGNAL_MATCH_FUNC | G_SIGNAL_MATCH_DATA,
-                               0, 0, NULL,
-                               G_CALLBACK (on_track_point_removed), map) != 0)
-        return;
-    g_signal_connect_object (track, "point-added",
-                             G_CALLBACK (on_gps_point_added), map, 0);
-    g_signal_connect_object (track, "notify",
-                             G_CALLBACK (on_track_changed), map, 0);
-    g_signal_connect_object (track, "point-removed",
-                             G_CALLBACK (on_track_point_removed), map, 0);
+    g_object_weak_ref (G_OBJECT (track), on_track_finalized, map);
+    g_signal_connect (track, "point-added", G_CALLBACK (on_gps_point_added), map);
+    g_signal_connect (track, "notify", G_CALLBACK (on_track_changed), map);
+    g_signal_connect (track, "point-removed", G_CALLBACK (on_track_point_removed), map);
 }
 
 static void
@@ -2705,6 +2685,7 @@ on_polygon_changed (OsmGpsMapPolygon *poly, GParamSpec *pspec, OsmGpsMap *map)
 {
     if (pspec && g_strcmp0 (pspec->name, "track") == 0) {
         OsmGpsMapTrack *track = osm_gps_map_polygon_get_track (poly);
+        map->priv->poly_tracks_dirty = TRUE;
         cancel_point_drag (map->priv, NULL);
         connect_track_signals (track, map);
     }
@@ -2722,24 +2703,23 @@ osm_gps_map_init (OsmGpsMap *object)
 
     priv->pixmap = NULL;
 
-    priv->trip_history = NULL;
     priv->gps = osm_gps_map_point_new_radians(0.0, 0.0);
     priv->gps_track_used = FALSE;
     priv->gps_heading = OSM_GPS_MAP_INVALID;
 
-    priv->gps_track = osm_gps_map_track_new();
-    g_signal_connect_object(priv->gps_track, "point-added",
-                            G_CALLBACK(on_gps_point_added), object, 0);
-    g_signal_connect_object(priv->gps_track, "notify",
-                            G_CALLBACK(on_track_changed), object, 0);
-    g_signal_connect_object(priv->gps_track, "point-removed",
-                            G_CALLBACK(on_track_point_removed), object, 0);
-
-    priv->tracks = NULL;
-    priv->polygons = NULL;
+    g_queue_init (&priv->tracks);
+    g_queue_init (&priv->polygons);
     g_queue_init (&priv->images);
+    g_queue_init (&priv->layers);
+    priv->image_links = g_hash_table_new (NULL, NULL);
+    priv->track_links = g_hash_table_new (NULL, NULL);
+    priv->poly_links = g_hash_table_new (NULL, NULL);
+    priv->poly_track_counts = g_hash_table_new (NULL, NULL);
+    priv->connected_tracks = g_hash_table_new (NULL, NULL);
     priv->images_dirty = FALSE;
-    priv->layers = NULL;
+
+    priv->gps_track = osm_gps_map_track_new();
+    connect_track_signals (priv->gps_track, object);
 
     priv->drag_counter = 0;
     priv->drag_mouse_dx = 0;
@@ -2869,6 +2849,7 @@ osm_gps_map_setup(OsmGpsMap *map)
     }
     /* parse the source uri */
     inspect_map_uri(priv);
+    priv->is_osmf = osm_gps_map_uri_is_osmf_tiles (map, priv->repo_uri);
     priv->osmf_expiry_warned = FALSE;
 
     /* setup the tile cache */
@@ -2954,7 +2935,14 @@ osm_gps_map_dispose (GObject *object)
         g_clear_object(&priv->soup_session);
     }
 
-    disconnect_track_signals(priv->gps_track, map);
+    if (priv->connected_tracks) {
+        GHashTableIter iter;
+        gpointer key;
+        g_hash_table_iter_init (&iter, priv->connected_tracks);
+        while (g_hash_table_iter_next (&iter, &key, NULL))
+            track_disconnect_raw (key, map);
+        g_clear_pointer (&priv->connected_tracks, g_hash_table_destroy);
+    }
     g_clear_object(&priv->gps_track);
 
     g_clear_pointer(&priv->tile_queue, g_hash_table_destroy);
@@ -2964,35 +2952,21 @@ osm_gps_map_dispose (GObject *object)
 
     /* images and layers contain GObjects which need unreffing, so free here */
     osm_gps_map_clear_images (map);
-    gslist_of_gobjects_free(&priv->layers);
-    for (GSList *l = priv->tracks; l != NULL; l = l->next)
-        disconnect_track_signals(l->data, map);
-    gslist_of_gobjects_free(&priv->tracks);
-    for (GSList *l = priv->polygons; l != NULL; l = l->next) {
+    g_clear_pointer(&priv->image_links, g_hash_table_destroy);
+    g_clear_pointer(&priv->track_links, g_hash_table_destroy);
+    g_clear_pointer(&priv->poly_links, g_hash_table_destroy);
+    g_clear_pointer(&priv->poly_track_counts, g_hash_table_destroy);
+    g_queue_clear_full (&priv->layers, g_object_unref);
+    priv->layers_gen++;
+    g_queue_clear_full (&priv->tracks, g_object_unref);
+    for (GList *l = priv->polygons.head; l != NULL; l = l->next)
         g_signal_handlers_disconnect_by_func (l->data, G_CALLBACK (on_polygon_changed), map);
-        disconnect_track_signals(osm_gps_map_polygon_get_track(l->data), map);
-    }
-    gslist_of_gobjects_free(&priv->polygons);
+    g_queue_clear_full (&priv->polygons, g_object_unref);
 
-    if(priv->pixmap) {
-        cairo_surface_destroy (priv->pixmap);
-        priv->pixmap = NULL;
-    }
-
-    if (priv->null_tile) {
-        g_object_unref (priv->null_tile);
-        priv->null_tile = NULL;
-    }
-
-    if (priv->idle_map_redraw != 0) {
-        g_source_remove (priv->idle_map_redraw);
-        priv->idle_map_redraw = 0;
-    }
-
-    if (priv->drag_expose_source != 0) {
-        g_source_remove (priv->drag_expose_source);
-        priv->drag_expose_source = 0;
-    }
+    g_clear_pointer (&priv->pixmap, cairo_surface_destroy);
+    g_clear_object (&priv->null_tile);
+    g_clear_handle_id (&priv->idle_map_redraw, g_source_remove);
+    g_clear_handle_id (&priv->drag_expose_source, g_source_remove);
 
     g_clear_pointer(&priv->gps, g_free);
 
@@ -3018,9 +2992,6 @@ osm_gps_map_finalize (GObject *object)
     g_free(priv->proxy_uri);
     g_free(priv->user_agent);
     g_free(priv->image_format);
-
-    /* trip and tracks contain simple non GObject types, so free them here */
-    gslist_of_data_free(&priv->trip_history);
 
     G_OBJECT_CLASS (osm_gps_map_parent_class)->finalize (object);
 }
@@ -3323,6 +3294,56 @@ osm_gps_map_scroll_event (GtkWidget *widget, GdkEventScroll  *event)
     return FALSE;
 }
 
+static void
+begin_point_interaction (OsmGpsMap *map, OsmGpsMapTrack *track, OsmGpsMapPoint *point,
+                         gboolean path_clickable, gboolean path_editable)
+{
+    OsmGpsMapPrivate *priv = map->priv;
+    priv->is_button_down = TRUE;
+    priv->drag_point = point;
+    priv->drag_track = track;
+    /*
+     * If the track/polygon is clickable mark this point as clicked and track
+     * if the mouse is not moved (too far). When only editable mark this point
+     * as dragging right away.
+     */
+    if (path_clickable) {
+        priv->is_clicked_point = TRUE;
+        priv->clicked_point_editable = path_editable ? 1 : 0;
+    } else {
+        priv->is_dragging_point = TRUE;
+    }
+    osm_gps_map_map_redraw (map);
+}
+
+static void
+insert_breaker_point (OsmGpsMap *map, OsmGpsMapTrack *track, gboolean path_clickable,
+                      gint ptx, int pty, int ctr)
+{
+    OsmGpsMapPrivate *priv = map->priv;
+    OsmGpsMapPoint newpoint = {0};
+
+    g_object_ref (map);
+    g_object_ref (track);
+    osm_gps_map_convert_screen_to_geographic (map, ptx, pty, &newpoint);
+    osm_gps_map_track_insert_point (track, &newpoint, ctr);
+    /*
+     * Also emit the point-clicked signal when a breaker has been clicked,
+     * but after the new point has been created.
+     */
+    if (path_clickable && !priv->is_disposed) {
+        OsmGpsMapPoint *inserted = osm_gps_map_track_get_point (track, ctr);
+        if (inserted &&
+            inserted->rlat == newpoint.rlat &&
+            inserted->rlon == newpoint.rlon)
+            g_signal_emit_by_name (track, "point-clicked", inserted);
+    }
+    if (!priv->is_disposed)
+        osm_gps_map_map_redraw (map);
+    g_object_unref (track);
+    g_object_unref (map);
+}
+
 static gboolean
 osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
 {
@@ -3348,18 +3369,17 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
         priv->drag_mouse_dy = 0;
     }
 
-    if (priv->layers)
+    if (priv->layers.head)
     {
-        GSList *layers = g_slist_copy (priv->layers);
-        GSList *list;
+        GList *layers = layers_snapshot (priv);
+        GList *list;
+        guint gen = priv->layers_gen;
         gboolean handled = FALSE;
 
         g_object_ref (map);
         for (list = layers; list != NULL; list = list->next)
-            g_object_ref (list->data);
-        for (list = layers; list != NULL; list = list->next)
         {
-            if (!g_slist_find (priv->layers, list->data))
+            if (priv->layers_gen != gen && !g_queue_find (&priv->layers, list->data))
                 continue;
             if (osm_gps_map_layer_button_press(list->data, map, event)) {
                 handled = TRUE;
@@ -3368,7 +3388,7 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
             if (priv->is_disposed)
                 break;
         }
-        gslist_of_gobjects_free (&layers);
+        g_list_free_full (layers, g_object_unref);
         if (priv->is_disposed || handled) {
             g_object_unref (map);
             return FALSE;
@@ -3386,7 +3406,7 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
         gtk_widget_get_allocation (widget, &allocation);
         center_x = (gint64)allocation.width / 2 + EXTRA_BORDER;
 
-        GSList* tracks = priv->tracks;
+        GList* tracks = priv->tracks.head;
         priv->clicked_x = event->x;
         priv->clicked_y = event->y;
         while(tracks)
@@ -3418,22 +3438,7 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                     double dist_sqrd = dx * dx + dy * dy;
                     if(dist_sqrd <= ((DOT_RADIUS + 1) * (DOT_RADIUS + 1)))
                     {
-                        priv->is_button_down = TRUE;
-                        priv->drag_point = point;
-                        priv->drag_track = track;
-                        /*
-                         * If the track is clickable mark this point as clicked
-                         * and track if the mouse is not moved (too far). When
-                         * this track is only editable mark this point as
-                         * dragging right away.
-                         */
-                        if(path_clickable) {
-                            priv->is_clicked_point = TRUE;
-                            priv->clicked_point_editable = path_editable ? 1 : 0;
-                        } else {
-                            priv->is_dragging_point = TRUE;
-                        }
-                        osm_gps_map_map_redraw(map);
+                        begin_point_interaction (map, track, point, path_clickable, path_editable);
                         return FALSE;
                     }
 
@@ -3469,27 +3474,7 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                         dist_sqrd = dx * dx + dy * dy;
                         if(dist_sqrd <= ((DOT_RADIUS + 1) * (DOT_RADIUS + 1)))
                         {
-                            OsmGpsMapPoint newpoint = {0};
-                            g_object_ref (map);
-                            g_object_ref (track);
-                            osm_gps_map_convert_screen_to_geographic(map, (gint)ptx, pty, &newpoint);
-                            osm_gps_map_track_insert_point(track, &newpoint, ctr);
-                            /*
-                             * Also emit the point-clicked signal when a
-                             * breaker has been clicked, but after the new
-                             * point has been created.
-                             */
-                            if(path_clickable && !priv->is_disposed) {
-                                OsmGpsMapPoint *inserted = osm_gps_map_track_get_point(track, ctr);
-                                if(inserted &&
-                                   inserted->rlat == newpoint.rlat &&
-                                   inserted->rlon == newpoint.rlon)
-                                    g_signal_emit_by_name(track, "point-clicked", inserted);
-                            }
-                            if(!priv->is_disposed)
-                                osm_gps_map_map_redraw(map);
-                            g_object_unref (track);
-                            g_object_unref (map);
+                            insert_breaker_point (map, track, path_clickable, (gint)ptx, pty, ctr);
                             return FALSE;
                         }
                     }
@@ -3504,7 +3489,7 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
             tracks = tracks->next;
         }
 
-        GSList* polys = priv->polygons;
+        GList* polys = priv->polygons.head;
         while(polys)
         {
             OsmGpsMapPolygon* poly = polys->data;
@@ -3548,22 +3533,7 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                     double dist_sqrd = dx * dx + dy * dy;
                     if(dist_sqrd <= ((DOT_RADIUS + 1) * (DOT_RADIUS + 1)))
                     {
-                        priv->is_button_down = TRUE;
-                        priv->drag_point = point;
-                        priv->drag_track = track;
-                        /*
-                         * If the polygon is clickable mark this point as
-                         * clicked and track if the mouse is not moved (too
-                         * far). When this track is only editable mark this
-                         * point as dragging right away.
-                         */
-                        if(path_clickable) {
-                            priv->is_clicked_point = TRUE;
-                            priv->clicked_point_editable = path_editable ? 1 : 0;
-                        } else {
-                            priv->is_dragging_point = TRUE;
-                        }
-                        osm_gps_map_map_redraw(map);
+                        begin_point_interaction (map, track, point, path_clickable, path_editable);
                         return FALSE;
                     }
 
@@ -3588,27 +3558,7 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                         dist_sqrd = dx * dx + dy * dy;
                         if(dist_sqrd <= ((DOT_RADIUS + 1) * (DOT_RADIUS + 1)))
                         {
-                            OsmGpsMapPoint newpoint = {0};
-                            g_object_ref (map);
-                            g_object_ref (track);
-                            osm_gps_map_convert_screen_to_geographic(map, (gint)ptx, pty, &newpoint);
-                            osm_gps_map_track_insert_point(track, &newpoint, ctr);
-                            /*
-                             * Also emit the point-clicked signal when a
-                             * breaker has been clicked, but after the new
-                             * point has been created.
-                             */
-                            if(path_clickable && !priv->is_disposed) {
-                                OsmGpsMapPoint *inserted = osm_gps_map_track_get_point(track, ctr);
-                                if(inserted &&
-                                   inserted->rlat == newpoint.rlat &&
-                                   inserted->rlon == newpoint.rlon)
-                                    g_signal_emit_by_name(track, "point-clicked", inserted);
-                            }
-                            if(!priv->is_disposed)
-                                osm_gps_map_map_redraw(map);
-                            g_object_unref (track);
-                            g_object_unref (map);
+                            insert_breaker_point (map, track, path_clickable, (gint)ptx, pty, ctr);
                             return FALSE;
                         }
                     }
@@ -3632,27 +3582,7 @@ osm_gps_map_button_press (GtkWidget *widget, GdkEventButton *event)
                     double dist_sqrd = dx * dx + dy * dy;
                     if(dist_sqrd <= ((DOT_RADIUS + 1) * (DOT_RADIUS + 1)))
                     {
-                        OsmGpsMapPoint newpoint = {0};
-                        g_object_ref (map);
-                        g_object_ref (track);
-                        osm_gps_map_convert_screen_to_geographic(map, (gint)ptx, pty, &newpoint);
-                        osm_gps_map_track_insert_point(track, &newpoint, ctr);
-                        /*
-                         * Also emit the point-clicked signal when a
-                         * breaker has been clicked, but after the new
-                         * point has been created.
-                         */
-                        if(path_clickable && !priv->is_disposed) {
-                            OsmGpsMapPoint *inserted = osm_gps_map_track_get_point(track, ctr);
-                            if(inserted &&
-                               inserted->rlat == newpoint.rlat &&
-                               inserted->rlon == newpoint.rlon)
-                                g_signal_emit_by_name(track, "point-clicked", inserted);
-                        }
-                        if(!priv->is_disposed)
-                            osm_gps_map_map_redraw(map);
-                        g_object_unref (track);
-                        g_object_unref (map);
+                        insert_breaker_point (map, track, path_clickable, (gint)ptx, pty, ctr);
                         return FALSE;
                     }
                 }
@@ -3969,21 +3899,20 @@ osm_gps_map_draw (GtkWidget *widget, cairo_t *cr)
 
     cairo_paint (cr);
 
-    if (priv->layers) {
-        GSList *layers = g_slist_copy (priv->layers);
-        GSList *list;
+    if (priv->layers.head) {
+        GList *layers = layers_snapshot (priv);
+        GList *list;
+        guint gen = priv->layers_gen;
 
         g_object_ref (map);
-        for (list = layers; list != NULL; list = list->next)
-            g_object_ref (list->data);
         for (list = layers; list != NULL; list = list->next) {
-            if (!g_slist_find (priv->layers, list->data))
+            if (priv->layers_gen != gen && !g_queue_find (&priv->layers, list->data))
                 continue;
             osm_gps_map_layer_draw(list->data, map, cr);
             if (priv->is_disposed)
                 break;
         }
-        gslist_of_gobjects_free (&layers);
+        g_list_free_full (layers, g_object_unref);
         g_object_unref (map);
     }
 
@@ -4963,11 +4892,12 @@ osm_gps_map_track_add (OsmGpsMap *map, OsmGpsMapTrack *track)
 
     g_return_if_fail (OSM_GPS_MAP_IS_MAP (map));
     priv = map->priv;
+    if (priv->is_disposed)
+        return;
 
     g_object_ref(track);
     connect_track_signals (track, map);
-
-    priv->tracks = g_slist_append(priv->tracks, track);
+    queue_index_add (&priv->tracks, priv->track_links, track);
     osm_gps_map_map_redraw_idle(map);
 }
 
@@ -4982,19 +4912,23 @@ osm_gps_map_track_add (OsmGpsMap *map, OsmGpsMapTrack *track)
 void
 osm_gps_map_track_remove_all (OsmGpsMap *map)
 {
-    GSList *removed;
+    OsmGpsMapPrivate *priv;
+    GList *removed;
 
     g_return_if_fail (OSM_GPS_MAP_IS_MAP (map));
+    priv = map->priv;
 
-    removed = map->priv->tracks;
-    map->priv->tracks = NULL;
-    for (GSList *l = removed; l != NULL; l = l->next) {
-        if (!map_references_track (map->priv, l->data)) {
-            cancel_point_drag (map->priv, l->data);
+    removed = priv->tracks.head;
+    g_queue_init (&priv->tracks);
+    if (priv->track_links)
+        g_hash_table_remove_all (priv->track_links);
+    for (GList *l = removed; l != NULL; l = l->next) {
+        if (!map_references_track (priv, l->data)) {
+            cancel_point_drag (priv, l->data);
             disconnect_track_signals (l->data, map);
         }
     }
-    gslist_of_gobjects_free(&removed);
+    g_list_free_full (removed, g_object_unref);
     osm_gps_map_map_redraw_idle(map);
 }
 
@@ -5010,22 +4944,23 @@ osm_gps_map_track_remove_all (OsmGpsMap *map)
 gboolean
 osm_gps_map_track_remove (OsmGpsMap *map, OsmGpsMapTrack *track)
 {
-    GSList *data;
+    OsmGpsMapPrivate *priv;
+    gboolean found;
 
     g_return_val_if_fail (OSM_GPS_MAP_IS_MAP (map), FALSE);
     g_return_val_if_fail (track != NULL, FALSE);
+    priv = map->priv;
 
-    data = g_slist_find (map->priv->tracks, track);
-    if (data) {
-        map->priv->tracks = g_slist_delete_link (map->priv->tracks, data);
-        if (!map_references_track (map->priv, track)) {
-            cancel_point_drag (map->priv, track);
+    found = queue_index_remove (&priv->tracks, priv->track_links, track, NULL);
+    if (found) {
+        if (!map_references_track (priv, track)) {
+            cancel_point_drag (priv, track);
             disconnect_track_signals (track, map);
         }
         g_object_unref (track);
     }
     osm_gps_map_map_redraw_idle(map);
-    return data != NULL;
+    return found;
 }
 
 void
@@ -5036,62 +4971,81 @@ osm_gps_map_polygon_add (OsmGpsMap *map, OsmGpsMapPolygon *poly)
 
     g_return_if_fail (OSM_GPS_MAP_IS_MAP (map));
     priv = map->priv;
+    if (priv->is_disposed)
+        return;
 
     g_object_ref(poly);
-
-    g_signal_connect_object (poly, "notify",
-                             G_CALLBACK (on_polygon_changed), map, 0);
+    if (!g_hash_table_contains (priv->poly_links, poly))
+        g_signal_connect (poly, "notify", G_CALLBACK (on_polygon_changed), map);
     track = osm_gps_map_polygon_get_track (poly);
     connect_track_signals (track, map);
-
-    priv->polygons = g_slist_append(priv->polygons, poly);
+    if (track && priv->poly_track_counts) {
+        guint c = GPOINTER_TO_UINT (g_hash_table_lookup (priv->poly_track_counts, track));
+        g_hash_table_insert (priv->poly_track_counts, track, GUINT_TO_POINTER (c + 1));
+    }
+    queue_index_add (&priv->polygons, priv->poly_links, poly);
     osm_gps_map_map_redraw_idle(map);
 }
 
 void
 osm_gps_map_polygon_remove_all(OsmGpsMap *map)
 {
-    GSList *removed;
+    OsmGpsMapPrivate *priv;
+    GList *removed;
 
     g_return_if_fail (OSM_GPS_MAP_IS_MAP (map));
+    priv = map->priv;
 
-    removed = map->priv->polygons;
-    map->priv->polygons = NULL;
-    for (GSList *l = removed; l != NULL; l = l->next) {
+    removed = priv->polygons.head;
+    g_queue_init (&priv->polygons);
+    if (priv->poly_links)
+        g_hash_table_remove_all (priv->poly_links);
+    if (priv->poly_track_counts)
+        g_hash_table_remove_all (priv->poly_track_counts);
+    priv->poly_tracks_dirty = FALSE;
+    for (GList *l = removed; l != NULL; l = l->next) {
         OsmGpsMapTrack *track = osm_gps_map_polygon_get_track (l->data);
         g_signal_handlers_disconnect_by_func (l->data, G_CALLBACK (on_polygon_changed), map);
-        if (!map_references_track (map->priv, track)) {
-            cancel_point_drag (map->priv, track);
+        if (!map_references_track (priv, track)) {
+            cancel_point_drag (priv, track);
             disconnect_track_signals (track, map);
         }
     }
-    gslist_of_gobjects_free(&removed);
+    g_list_free_full (removed, g_object_unref);
     osm_gps_map_map_redraw_idle(map);
 }
 
 gboolean
 osm_gps_map_polygon_remove(OsmGpsMap *map, OsmGpsMapPolygon *poly)
 {
-    GSList *data;
+    OsmGpsMapPrivate *priv;
+    gboolean found, still_present = FALSE;
 
     g_return_val_if_fail (OSM_GPS_MAP_IS_MAP (map), FALSE);
     g_return_val_if_fail (poly != NULL, FALSE);
+    priv = map->priv;
 
-    data = g_slist_find (map->priv->polygons, poly);
-    if (data) {
-        map->priv->polygons = g_slist_delete_link (map->priv->polygons, data);
-        if (!g_slist_find (map->priv->polygons, poly)) {
-            OsmGpsMapTrack *track = osm_gps_map_polygon_get_track (poly);
+    found = queue_index_remove (&priv->polygons, priv->poly_links, poly, &still_present);
+    if (found) {
+        OsmGpsMapTrack *track = osm_gps_map_polygon_get_track (poly);
+        if (!priv->poly_tracks_dirty && track && priv->poly_track_counts) {
+            guint c = GPOINTER_TO_UINT (g_hash_table_lookup (priv->poly_track_counts, track));
+            if (c <= 1)
+                g_hash_table_remove (priv->poly_track_counts, track);
+            else
+                g_hash_table_insert (priv->poly_track_counts, track, GUINT_TO_POINTER (c - 1));
+        }
+        if (!still_present) {
             g_signal_handlers_disconnect_by_func (poly, G_CALLBACK (on_polygon_changed), map);
-            if (!map_references_track (map->priv, track)) {
-                cancel_point_drag (map->priv, track);
+            if (!map_references_track (priv, track)) {
+                cancel_point_drag (priv, track);
                 disconnect_track_signals (track, map);
             }
         }
         g_object_unref (poly);
     }
     osm_gps_map_map_redraw_idle(map);
-    return data != NULL;
+    return found;
 }
 
 
@@ -5114,12 +5068,7 @@ osm_gps_map_gps_clear (OsmGpsMap *map)
     disconnect_track_signals(priv->gps_track, map);
     g_object_unref(priv->gps_track);
     priv->gps_track = osm_gps_map_track_new();
-    g_signal_connect_object(priv->gps_track, "point-added",
-                            G_CALLBACK(on_gps_point_added), map, 0);
-    g_signal_connect_object(priv->gps_track, "notify",
-                            G_CALLBACK(on_track_changed), map, 0);
-    g_signal_connect_object(priv->gps_track, "point-removed",
-                            G_CALLBACK(on_track_point_removed), map, 0);
+    connect_track_signals (priv->gps_track, map);
     osm_gps_map_map_redraw_idle(map);
 }
 
@@ -5221,6 +5170,8 @@ on_image_changed (OsmGpsMapImage *image, GParamSpec *pspec, OsmGpsMap *map)
 {
     if (!pspec || g_strcmp0 (pspec->name, "z-order") == 0)
         map->priv->images_dirty = TRUE;
+    if (!pspec || g_strcmp0 (pspec->name, "pixbuf") == 0)
+        map->priv->max_image_pad = -1;
     osm_gps_map_map_redraw_idle (map);
 }
 
@@ -5232,7 +5183,10 @@ osm_gps_map_clear_images (OsmGpsMap *map)
     GList *l;
 
     g_queue_init (&priv->images);
+    if (priv->image_links)
+        g_hash_table_remove_all (priv->image_links);
     priv->images_dirty = FALSE;
+    priv->max_image_pad = 0;
 
     for (l = head; l != NULL; l = l->next) {
         g_signal_handlers_disconnect_by_func (l->data,
@@ -5316,7 +5270,12 @@ osm_gps_map_image_add_with_alignment_z (OsmGpsMap *map, float latitude, float lo
             if (osm_gps_map_image_get_zorder (im) < tail_z)
                 priv->images_dirty = TRUE;
         }
-        g_queue_push_tail (&priv->images, im);
+        if (image && priv->max_image_pad >= 0) {
+            int pad = gdk_pixbuf_get_width (image) + gdk_pixbuf_get_height (image);
+            if (pad > priv->max_image_pad)
+                priv->max_image_pad = pad;
+        }
+        queue_index_add (&priv->images, priv->image_links, im);
         osm_gps_map_map_redraw_idle (map);
 
         g_object_ref (im);
@@ -5339,7 +5298,6 @@ gboolean
 osm_gps_map_image_remove (OsmGpsMap *map, OsmGpsMapImage *image)
 {
     OsmGpsMapPrivate *priv;
-    GList *link;
     gboolean found;
 
     g_return_val_if_fail (OSM_GPS_MAP_IS_MAP (map), FALSE);
@@ -5347,10 +5305,8 @@ osm_gps_map_image_remove (OsmGpsMap *map, OsmGpsMapImage *image)
 
     priv = map->priv;
     g_object_ref (map);
-    link = g_queue_find (&priv->images, image);
-    found = (link != NULL);
+    found = queue_index_remove (&priv->images, priv->image_links, image, NULL);
     if (found) {
-        g_queue_delete_link (&priv->images, link);
         g_signal_handlers_disconnect_by_func (image,
                                               G_CALLBACK (on_image_changed),
                                               map);
@@ -5398,7 +5354,8 @@ osm_gps_map_layer_add (OsmGpsMap *map, OsmGpsMapLayer *layer)
     g_return_if_fail (OSM_GPS_MAP_IS_LAYER (layer));
 
     g_object_ref(G_OBJECT(layer));
-    map->priv->layers = g_slist_append(map->priv->layers, layer);
+    g_queue_push_tail (&map->priv->layers, layer);
+    map->priv->layers_gen++;
 }
 
 /**
@@ -5414,14 +5371,18 @@ osm_gps_map_layer_add (OsmGpsMap *map, OsmGpsMapLayer *layer)
 gboolean
 osm_gps_map_layer_remove (OsmGpsMap *map, OsmGpsMapLayer *layer)
 {
-    GSList *data;
+    gboolean found;
 
     g_return_val_if_fail (OSM_GPS_MAP_IS_MAP (map), FALSE);
     g_return_val_if_fail (layer != NULL, FALSE);
 
-    data = gslist_remove_one_gobject (&map->priv->layers, G_OBJECT(layer));
+    found = g_queue_remove (&map->priv->layers, layer);
+    if (found) {
+        map->priv->layers_gen++;
+        g_object_unref (layer);
+    }
     osm_gps_map_map_redraw_idle(map);
-    return data != NULL;
+    return found;
 }
 
 /**
@@ -5435,9 +5396,14 @@ osm_gps_map_layer_remove (OsmGpsMap *map, OsmGpsMapLayer *layer)
 void
 osm_gps_map_layer_remove_all (OsmGpsMap *map)
 {
+    GList *removed;
+
     g_return_if_fail (OSM_GPS_MAP_IS_MAP (map));
 
-    gslist_of_gobjects_free(&map->priv->layers);
+    removed = map->priv->layers.head;
+    g_queue_init (&map->priv->layers);
+    map->priv->layers_gen++;
+    g_list_free_full (removed, g_object_unref);
     osm_gps_map_map_redraw_idle(map);
 }
 
