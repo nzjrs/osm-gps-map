@@ -31,6 +31,7 @@
 #include <gdk-pixbuf/gdk-pixbuf.h>
 
 #include "converter.h"
+#include "private.h"
 #include "osm-gps-map-track.h"
 #include "osm-gps-map-image.h"
 
@@ -293,5 +294,12 @@ float osm_gps_map_image_get_rotation(OsmGpsMapImage* object)
 void osm_gps_map_image_set_rotation(OsmGpsMapImage* object, float rot)
 {
     object->priv->rotation = rot;
+}
+
+G_GNUC_INTERNAL int
+_osm_gps_map_image_max_pad (OsmGpsMapImage *image)
+{
+    OsmGpsMapImagePrivate *priv = image->priv;
+    return priv->pixbuf ? (priv->w + priv->h) : -1;
 }
 

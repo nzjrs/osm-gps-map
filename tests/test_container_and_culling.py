@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
+import ctypes
 import hashlib
 import os
+import shutil
 import tempfile
 import unittest
 
@@ -15,6 +17,18 @@ gi.require_version('OsmGpsMap', '1.0')
 gi.require_foreign('cairo')
 
 from gi.repository import GdkPixbuf, GLib, GObject, Gtk, Soup, OsmGpsMap
+
+
+def _g_object_set_pointer(obj, prop_name, target):
+	libname = (shutil.which("libgobject-2.0-0.dll") or "libgobject-2.0-0.dll") if os.name == "nt" else "libgobject-2.0.so.0"
+	gobject = ctypes.CDLL(libname)
+	gobject.g_object_set.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
+	gobject.g_object_ref.argtypes = [ctypes.c_void_p]
+	gobject.g_object_ref.restype = ctypes.c_void_p
+	ptr = hash(target) if target is not None else 0
+	if target is not None:
+		gobject.g_object_ref(ptr)
+	gobject.g_object_set(hash(obj), prop_name.encode("ascii"), ptr, None)
 
 
 def _solid_pixbuf(rgba, size=16):
@@ -212,54 +226,168 @@ class TestContainersAndCulling(unittest.TestCase):
 			_flush()
 
 	def test_offscreen_image_and_track_culling_pixel_exact(self):
+		# Track-only diagonal crossing: both endpoints outside viewport, no image overlap
+		osm_bg, win_bg = _make_offscreen_map(zoom=10, lat=0.0, lon=0.0, size=200)
 		osm_ref, win_ref = _make_offscreen_map(zoom=10, lat=0.0, lon=0.0, size=200)
 		osm_big, win_big = _make_offscreen_map(zoom=10, lat=0.0, lon=0.0, size=200)
 		try:
-			red = _solid_pixbuf(0xFF0000FF, size=16)
-			green = _solid_pixbuf(0x00FF00FF, size=16)
-			blue = _solid_pixbuf(0x0000FFFF, size=20)
+			bg_pb = _capture_pixbuf(osm_bg, win_bg)
 
-			for lat, lon, pb, xa, ya, z, rot in [
-				(0.0, 0.0, red, 0.5, 0.5, 0, 0.0),
-				(0.0, 0.0, green, 0.5, 0.5, 2, 35.0),
-				(0.05, 0.05, blue, 0.0, 1.0, 1, -45.0),
-				(0.13, 0.0, blue, 0.5, 0.5, 3, 20.0),
-			]:
-				im1 = osm_ref.image_add_with_alignment_z(lat, lon, pb, xa, ya, z)
-				im2 = osm_big.image_add_with_alignment_z(lat, lon, pb, xa, ya, z)
-				if rot:
-					im1.set_rotation(rot)
-					im2.set_rotation(rot)
-
-			for i in range(50):
-				im = osm_big.image_add_with_alignment_z(25.0 + i * 0.2, 25.0 + i * 0.2, red, 0.5, 0.5, i % 3)
-				if i % 5 == 0:
-					im.set_rotation(45.0)
-
-			# Diagonal segment whose endpoints are both outside viewport must still draw
-			def _build_onscreen_track():
+			def _build_diag_track():
 				tr = OsmGpsMap.MapTrack()
 				tr.set_property("editable", True)
+				tr.set_property("line-width", 8.0)
 				for lat, lon in [(0.5, -0.5), (-0.5, 0.5), (0.0, 0.0), (0.04, 0.04)]:
 					tr.add_point(OsmGpsMap.MapPoint.new_degrees(lat, lon))
 				tr.set_highlight_point(tr.get_point(2))
 				return tr
 
-			osm_ref.track_add(_build_onscreen_track())
-			osm_big.track_add(_build_onscreen_track())
-
+			osm_ref.track_add(_build_diag_track())
+			osm_big.track_add(_build_diag_track())
 			tr_far = OsmGpsMap.MapTrack()
 			tr_far.set_property("editable", True)
 			for i in range(50):
 				tr_far.add_point(OsmGpsMap.MapPoint.new_degrees(35.0 + i * 0.02, 40.0 + i * 0.02))
 			osm_big.track_add(tr_far)
 
-			ref_pb = _capture_pixbuf(osm_ref, win_ref)
-			self.assertNotEqual(_pixel_rgb(ref_pb, 100, 100), (204, 204, 204))
-			self.assertEqual(_pixbuf_digest(_capture_pixbuf(osm_big, win_big)), _pixbuf_digest(ref_pb))
+			ref_track_pb = _capture_pixbuf(osm_ref, win_ref)
+			# Verify diagonal track actually painted pixels distinct from background
+			self.assertNotEqual(_pixel_rgb(ref_track_pb, 100, 100), _pixel_rgb(bg_pb, 100, 100))
+			self.assertNotEqual(_pixel_rgb(ref_track_pb, 40, 40), _pixel_rgb(bg_pb, 40, 40))
+			self.assertEqual(_pixbuf_digest(_capture_pixbuf(osm_big, win_big)), _pixbuf_digest(ref_track_pb))
+
+			# Add onscreen rotated/aligned markers + offscreen markers
+			red = _solid_pixbuf(0xFF0000FF, size=16)
+			green = _solid_pixbuf(0x00FF00FF, size=16)
+			blue = _solid_pixbuf(0x0000FFFF, size=20)
+			for lat, lon, pb, xa, ya, z, rot in [
+				(0.0, 0.0, red, 0.5, 0.5, 0, 0.0),
+				(0.0, 0.0, green, 0.5, 0.5, 2, 35.0),
+				(0.05, 0.05, blue, 0.0, 1.0, 1, -45.0),
+				(0.13, 0.0, blue, 1.0, 0.0, 3, 20.0),
+			]:
+				im1 = osm_ref.image_add_with_alignment_z(lat, lon, pb, xa, ya, z)
+				im2 = osm_big.image_add_with_alignment_z(lat, lon, pb, xa, ya, z)
+				if rot:
+					im1.set_rotation(rot)
+					im2.set_rotation(rot)
+			for i in range(50):
+				im = osm_big.image_add_with_alignment_z(25.0 + i * 0.2, 25.0 + i * 0.2, red, 0.5, 0.5, i % 3)
+				if i % 5 == 0:
+					im.set_rotation(45.0)
+			self.assertEqual(_pixbuf_digest(_capture_pixbuf(osm_big, win_big)), _pixbuf_digest(_capture_pixbuf(osm_ref, win_ref)))
 		finally:
+			win_bg.destroy()
 			win_ref.destroy()
 			win_big.destroy()
+			_flush()
+
+	def test_high_zoom_and_dateline_edge_culling(self):
+		# Zoom 20 near high latitude (where pixel2lat float ulp is largest) + dateline wrap
+		for zoom, clat, clon in [(20, 60.0, 10.0), (19, -55.0, 179.99), (6, 0.0, 180.0)]:
+			osm_bg, win_bg = _make_offscreen_map(zoom=zoom, lat=clat, lon=clon, size=200)
+			osm_ref, win_ref = _make_offscreen_map(zoom=zoom, lat=clat, lon=clon, size=200)
+			osm_big, win_big = _make_offscreen_map(zoom=zoom, lat=clat, lon=clon, size=200)
+			try:
+				bg_pb = _capture_pixbuf(osm_bg, win_bg)
+				red = _solid_pixbuf(0xFF0000FF, size=10)
+				# Place markers 2px inside all four viewport edges
+				edge_coords = []
+				for px, py in [(100, 2), (100, 197), (2, 100), (197, 100)]:
+					pt = osm_ref.convert_screen_to_geographic(px, py)
+					lat, lon = pt.get_degrees()
+					sx, sy = osm_ref.convert_geographic_to_screen(pt)
+					edge_coords.append((max(0, min(199, int(sx))), max(0, min(199, int(sy))), lat, lon))
+					osm_ref.image_add_with_alignment_z(lat, lon, red, 0.5, 0.5, 0)
+					osm_big.image_add_with_alignment_z(lat, lon, red, 0.5, 0.5, 0)
+
+				# North-to-south track crossing top and bottom edges (endpoints outside view)
+				pt_top = osm_ref.convert_screen_to_geographic(60, -80)
+				pt_bot = osm_ref.convert_screen_to_geographic(60, 280)
+				for target in (osm_ref, osm_big):
+					tr = OsmGpsMap.MapTrack()
+					tr.set_property("line-width", 4.0)
+					tr.add_point(pt_top)
+					tr.add_point(pt_bot)
+					target.track_add(tr)
+
+				for i in range(20):
+					osm_big.image_add(clat - 20.0 + i * 0.1, 0.0, red)
+
+				ref_pb = _capture_pixbuf(osm_ref, win_ref)
+				big_pb = _capture_pixbuf(osm_big, win_big)
+				# Confirm every edge marker and crossing track actually drew
+				for px, py, _, _ in edge_coords:
+					self.assertNotEqual(_pixel_rgb(big_pb, px, py), _pixel_rgb(bg_pb, px, py))
+				self.assertNotEqual(_pixel_rgb(big_pb, 60, 100), _pixel_rgb(bg_pb, 60, 100))
+				self.assertEqual(_pixbuf_digest(big_pb), _pixbuf_digest(ref_pb))
+			finally:
+				win_bg.destroy()
+				win_ref.destroy()
+				win_big.destroy()
+				_flush()
+
+	def test_reentrant_dispose_and_frozen_notify_edge_cases(self):
+		# Re-entrant remove_all from object finalizers during map dispose must not double-unref
+		osm_d = OsmGpsMap.Map(map_source=OsmGpsMap.MapSource_t.NULL, repo_uri="none://", tile_cache="none://", auto_download=False)
+		lyr = _CountingLayer(0)
+		tr = OsmGpsMap.MapTrack()
+		poly = OsmGpsMap.MapPolygon()
+		osm_d.layer_add(lyr)
+		osm_d.track_add(tr)
+		osm_d.polygon_add(poly)
+		fired = []
+		def _on_gone(tag, fn):
+			fired.append(tag)
+			fn()
+
+		lyr.weak_ref(lambda: _on_gone("lyr", osm_d.layer_remove_all))
+		tr.weak_ref(lambda: _on_gone("tr", osm_d.track_remove_all))
+		poly.weak_ref(lambda: _on_gone("poly", osm_d.polygon_remove_all))
+		del lyr, tr, poly
+		osm_d.run_dispose()
+		self.assertEqual(sorted(fired), ["lyr", "poly", "tr"])
+
+		# Frozen-notify polygon track swap must not disconnect live polygon B's track
+		osm, win = _make_offscreen_map(zoom=6)
+		try:
+			counter = _CountingLayer(0)
+			osm.layer_add(counter)
+			poly_a = OsmGpsMap.MapPolygon()
+			poly_b = OsmGpsMap.MapPolygon()
+			track_b = poly_b.get_track()
+			osm.polygon_add(poly_a)
+			osm.polygon_add(poly_b)
+			_capture_pixbuf(osm, win)
+
+			poly_a.freeze_notify()
+			_g_object_set_pointer(poly_a, "track", track_b)
+			self.assertTrue(osm.polygon_remove(poly_a))
+			poly_a.thaw_notify()
+			_flush()
+
+			before = counter.render_calls
+			track_b.set_property("line-width", 9.0)
+			_flush()
+			self.assertGreater(counter.render_calls, before)
+
+			# Frozen-notify image pixbuf growth outside viewport must still draw overlapping pixels
+			bg_pb = _capture_pixbuf(osm, win)
+			small = _solid_pixbuf(0x00FF00FF, size=4)
+			big = _solid_pixbuf(0xFF0000FF, size=120)
+			pt_out = osm.convert_screen_to_geographic(100, -30)
+			olat, olon = pt_out.get_degrees()
+			im = osm.image_add_with_alignment_z(olat, olon, small, 0.5, 0.5, 0)
+			self.assertEqual(_pixbuf_digest(_capture_pixbuf(osm, win)), _pixbuf_digest(bg_pb))
+
+			im.freeze_notify()
+			im.set_property("pixbuf", big)
+			# Centered at y=-30 with h=120 covers y=[-90, 30), so (100, 10) must be red even while frozen
+			pb_frozen = _capture_pixbuf(osm, win)
+			self.assertEqual(_pixel_rgb(pb_frozen, 100, 10), (255, 0, 0))
+			im.thaw_notify()
+		finally:
+			win.destroy()
 			_flush()
 
 	def test_uri_markers_all_and_repeated(self):

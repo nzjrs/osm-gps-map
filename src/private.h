@@ -65,4 +65,6 @@
 /* equatorial radius in meters */
 #define OSM_EQ_RADIUS   (6378137.0)
 
+G_GNUC_INTERNAL int _osm_gps_map_image_max_pad (OsmGpsMapImage *image);
+
 #endif /* _PRIVATE_H_ */
