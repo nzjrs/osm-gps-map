@@ -42,7 +42,10 @@ enum
     PROP_LINE_WIDTH,
     PROP_ALPHA,
     PROP_COLOR,
-    PROP_EDITABLE
+    PROP_EDITABLE,
+    PROP_CLICKABLE,
+    PROP_HIGHLIGHT_POINT,
+    PROP_HIGHLIGHT_COLOR
 };
 
 enum
@@ -51,6 +54,7 @@ enum
     POINT_CHANGED,
     POINT_INSERTED,
     POINT_REMOVED,
+    POINT_CLICKED,
     LAST_SIGNAL
 };
 
@@ -64,6 +68,16 @@ struct _OsmGpsMapTrackPrivate
     gfloat alpha;
     GdkRGBA color;
     gboolean editable;
+    gboolean clickable;
+
+    /*
+     * Properties for highlighted points.
+     * highlight_point - Must be a pointer to a element in the list of points
+     * associated with this track or NULL.
+     * highlight_color - The color used to indicate this point as highlighted.
+     */
+    OsmGpsMapPoint *highlight_point;
+    GdkRGBA highlight_color;
 };
 
 G_DEFINE_TYPE_WITH_PRIVATE(OsmGpsMapTrack, osm_gps_map_track, G_TYPE_OBJECT)
@@ -72,6 +86,31 @@ G_DEFINE_TYPE_WITH_PRIVATE(OsmGpsMapTrack, osm_gps_map_track, G_TYPE_OBJECT)
 #define DEFAULT_G   (0)
 #define DEFAULT_B   (0)
 #define DEFAULT_A   (0.6)
+
+#define DEFAULT_HIGHLIGHT_R   (0)
+#define DEFAULT_HIGHLIGHT_G   (0)
+#define DEFAULT_HIGHLIGHT_B   (0.6)
+#define DEFAULT_HIGHLIGHT_A   (0.6)
+
+static OsmGpsMapPoint *
+osm_gps_map_track_resolve_point (OsmGpsMapTrackPrivate *priv,
+                                 OsmGpsMapPoint *point)
+{
+    GSList *l;
+
+    if (!point)
+        return NULL;
+    if (g_slist_find (priv->track, point) != NULL)
+        return point;
+    /* GI bindings copy GBoxed return values from get_point(); match by value
+     * so priv->highlight_point always references the owned list element. */
+    for (l = priv->track; l != NULL; l = l->next) {
+        OsmGpsMapPoint *p = l->data;
+        if (p->rlat == point->rlat && p->rlon == point->rlon)
+            return p;
+    }
+    return NULL;
+}
 
 static void
 osm_gps_map_track_get_property (GObject    *object,
@@ -100,6 +139,15 @@ osm_gps_map_track_get_property (GObject    *object,
             break;
         case PROP_EDITABLE:
             g_value_set_boolean(value, priv->editable);
+            break;
+        case PROP_CLICKABLE:
+            g_value_set_boolean(value, priv->clickable);
+            break;
+        case PROP_HIGHLIGHT_POINT:
+            g_value_set_boxed(value, priv->highlight_point);
+            break;
+        case PROP_HIGHLIGHT_COLOR:
+            g_value_set_boxed(value, &priv->highlight_color);
             break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
@@ -137,6 +185,20 @@ osm_gps_map_track_set_property (GObject      *object,
         case PROP_EDITABLE:
             priv->editable = g_value_get_boolean(value);
             break;
+        case PROP_CLICKABLE:
+            priv->clickable = g_value_get_boolean(value);
+            break;
+        case PROP_HIGHLIGHT_POINT: {
+            OsmGpsMapPoint *pt = g_value_get_boxed(value);
+            OsmGpsMapPoint *resolved = osm_gps_map_track_resolve_point (priv, pt);
+            g_return_if_fail (pt == NULL || resolved != NULL);
+            priv->highlight_point = resolved;
+            } break;
+        case PROP_HIGHLIGHT_COLOR: {
+            GdkRGBA *c = g_value_get_boxed (value);
+            if (c)
+                priv->highlight_color = *c;
+            } break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
     }
@@ -149,6 +211,7 @@ osm_gps_map_track_dispose (GObject *object)
     OsmGpsMapTrackPrivate *priv = OSM_GPS_MAP_TRACK(object)->priv;
 
     if (priv->track) {
+        priv->highlight_point = NULL;
         g_slist_foreach(priv->track, (GFunc) g_free, NULL);
         g_slist_free(priv->track);
         priv->track = NULL;
@@ -224,6 +287,30 @@ osm_gps_map_track_class_init (OsmGpsMapTrackClass *klass)
                                                            FALSE,
                                                            G_PARAM_READABLE | G_PARAM_WRITABLE | G_PARAM_CONSTRUCT));
 
+    g_object_class_install_property (object_class,
+                                     PROP_CLICKABLE,
+                                     g_param_spec_boolean ("clickable",
+                                                           "clickable",
+                                                           "should this track be clickable",
+                                                           FALSE,
+                                                           G_PARAM_READABLE | G_PARAM_WRITABLE | G_PARAM_CONSTRUCT));
+
+    g_object_class_install_property (object_class,
+                                     PROP_HIGHLIGHT_POINT,
+                                     g_param_spec_boxed ("highlight-point",
+                                                         "highlight point",
+                                                         "point in this track that must be highlighted",
+                                                         OSM_TYPE_GPS_MAP_POINT,
+                                                         G_PARAM_READABLE | G_PARAM_WRITABLE));
+
+    g_object_class_install_property (object_class,
+                                     PROP_HIGHLIGHT_COLOR,
+                                     g_param_spec_boxed ("highlight-color",
+                                                         "highlight color",
+                                                         "color used to mark a highlighted point",
+                                                         GDK_TYPE_RGBA,
+                                                         G_PARAM_READABLE | G_PARAM_WRITABLE));
+
     /**
     * OsmGpsMapTrack::point-added:
     * @self: A #OsmGpsMapTrack
@@ -275,6 +362,27 @@ osm_gps_map_track_class_init (OsmGpsMapTrackClass *klass)
 	                            G_TYPE_NONE,
 	                            1,
 	                            G_TYPE_INT);
+
+    /**
+     * OsmGpsMapTrack::point-clicked:
+     * @self: A #OsmGpsMapTrack
+     * @point: The clicked #OsmGpsMapPoint
+     *
+     * Emitted when a point on a clickable #OsmGpsMapTrack (or clickable
+     * #OsmGpsMapPolygon) is clicked.
+     *
+     * Since: 1.3.0
+     */
+    signals [POINT_CLICKED] = g_signal_new ("point-clicked",
+	                            OSM_TYPE_GPS_MAP_TRACK,
+	                            G_SIGNAL_RUN_FIRST,
+	                            0,
+	                            NULL,
+	                            NULL,
+	                            g_cclosure_marshal_VOID__BOXED,
+	                            G_TYPE_NONE,
+	                            1,
+	                            OSM_TYPE_GPS_MAP_POINT);
 }
 
 static void
@@ -285,6 +393,13 @@ osm_gps_map_track_init (OsmGpsMapTrack *self)
     self->priv->color.red = DEFAULT_R;
     self->priv->color.green = DEFAULT_G;
     self->priv->color.blue = DEFAULT_B;
+
+    self->priv->highlight_color.red = DEFAULT_HIGHLIGHT_R;
+    self->priv->highlight_color.green = DEFAULT_HIGHLIGHT_G;
+    self->priv->highlight_color.blue = DEFAULT_HIGHLIGHT_B;
+    self->priv->highlight_color.alpha = DEFAULT_HIGHLIGHT_A;
+
+    self->priv->highlight_point = NULL;
 }
 
 void
@@ -317,6 +432,10 @@ osm_gps_map_track_remove_point(OsmGpsMapTrack* track, int pos)
 
     pgl = link->data;
     priv->track = g_slist_delete_link (priv->track, link);
+    if (priv->highlight_point == pgl) {
+        priv->highlight_point = NULL;
+        g_object_notify (G_OBJECT (track), "highlight-point");
+    }
     g_signal_emit (track, signals[POINT_REMOVED], 0, pos);
     g_boxed_free (OSM_TYPE_GPS_MAP_POINT, pgl);
 }
@@ -370,6 +489,23 @@ osm_gps_map_track_get_color (OsmGpsMapTrack *track, GdkRGBA *color)
     color->blue = track->priv->color.blue;
 }
 
+void
+osm_gps_map_track_set_highlight_color (OsmGpsMapTrack *track, GdkRGBA *color)
+{
+    g_return_if_fail (OSM_GPS_MAP_IS_TRACK (track));
+    g_return_if_fail (color != NULL);
+    track->priv->highlight_color = *color;
+    g_object_notify (G_OBJECT (track), "highlight-color");
+}
+
+void
+osm_gps_map_track_get_highlight_color (OsmGpsMapTrack *track, GdkRGBA *color)
+{
+    g_return_if_fail (OSM_GPS_MAP_IS_TRACK (track));
+    g_return_if_fail (color != NULL);
+    *color = track->priv->highlight_color;
+}
+
 double
 osm_gps_map_track_get_length(OsmGpsMapTrack* track)
 {
@@ -390,6 +526,27 @@ osm_gps_map_track_get_length(OsmGpsMapTrack* track)
         points = points->next;
     }
     return ret;
+}
+
+void
+osm_gps_map_track_set_highlight_point(OsmGpsMapTrack* track, OsmGpsMapPoint *point)
+{
+    OsmGpsMapPoint *resolved;
+
+    g_return_if_fail (OSM_GPS_MAP_IS_TRACK (track));
+    resolved = osm_gps_map_track_resolve_point (track->priv, point);
+    g_return_if_fail (point == NULL || resolved != NULL);
+    track->priv->highlight_point = resolved;
+    /* Notify ourself of the new highlight point.
+     * When a map object is listening it will update the map. */
+    g_object_notify (G_OBJECT (track), "highlight-point");
+}
+
+OsmGpsMapPoint *
+osm_gps_map_track_get_highlight_point(OsmGpsMapTrack* track)
+{
+    g_return_val_if_fail (OSM_GPS_MAP_IS_TRACK (track), NULL);
+    return track->priv->highlight_point;
 }
 
 

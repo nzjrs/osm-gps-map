@@ -112,6 +112,28 @@ void                osm_gps_map_track_set_color     (OsmGpsMapTrack *track, GdkR
 void                osm_gps_map_track_get_color     (OsmGpsMapTrack *track, GdkRGBA *color);
 
 /**
+ * osm_gps_map_track_set_highlight_color:
+ * @track: (in): a #OsmGpsMapTrack
+ * @color: (in): color used to draw the highlighted point
+ *
+ * Set the color used to draw the track's highlighted point.
+ *
+ * Since: 1.3.0
+ **/
+void                osm_gps_map_track_set_highlight_color (OsmGpsMapTrack *track, GdkRGBA *color);
+
+/**
+ * osm_gps_map_track_get_highlight_color:
+ * @track: (in): a #OsmGpsMapTrack
+ * @color: (out caller-allocates): highlight color
+ *
+ * Get the color used to draw the track's highlighted point.
+ *
+ * Since: 1.3.0
+ **/
+void                osm_gps_map_track_get_highlight_color (OsmGpsMapTrack *track, GdkRGBA *color);
+
+/**
  * osm_gps_map_track_remove_point:
  * @track: (in): a #OsmGpsMapTrack
  * @pos: Position of the point to remove
@@ -168,6 +190,28 @@ OsmGpsMapPoint*     osm_gps_map_track_get_point(OsmGpsMapTrack* track, int pos);
  **/
 double              osm_gps_map_track_get_length(OsmGpsMapTrack* track);
 
+/**
+ * osm_gps_map_track_set_highlight_point:
+ * @track: (in): a #OsmGpsMapTrack
+ * @point: (in) (nullable): a #OsmGpsMapPoint belonging to @track, or %NULL to clear
+ *
+ * Mark the given point as highlighted on this track. @point must belong to
+ * @track's point list or be %NULL.
+ *
+ * Since: 1.3.0
+ **/
+void                osm_gps_map_track_set_highlight_point(OsmGpsMapTrack* track, OsmGpsMapPoint *point);
+
+/**
+ * osm_gps_map_track_get_highlight_point:
+ * @track: (in): a #OsmGpsMapTrack
+ *
+ * Get the currently highlighted point on @track, or %NULL if none is set.
+ *
+ * Returns: (transfer none) (nullable): the highlighted #OsmGpsMapPoint, or %NULL
+ * Since: 1.3.0
+ **/
+OsmGpsMapPoint *    osm_gps_map_track_get_highlight_point(OsmGpsMapTrack* track);
 
 G_END_DECLS
 

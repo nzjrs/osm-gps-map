@@ -55,6 +55,7 @@ docs/reference/libosmgpsmap.interfaces
 docs/reference/libosmgpsmap.prerequisites
 docs/reference/libosmgpsmap.signals
 docs/reference/version.xml
+examples/clickable_track
 examples/editable_track
 examples/polygon
 m4/gnome-compiler-flags.m4
