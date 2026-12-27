@@ -100,8 +100,13 @@ G_DEFINE_TYPE_WITH_PRIVATE(OsmGpsMapTrack, osm_gps_map_track, G_TYPE_OBJECT)
 static void
 track_nodes_grow (OsmGpsMapTrackPrivate *priv)
 {
-    guint new_cap = priv->nodes_cap ? (priv->nodes_cap * 2) : 16;
-    GSList **new_nodes = g_new (GSList *, new_cap);
+    guint new_cap;
+    GSList **new_nodes;
+
+    if (priv->nodes_cap > G_MAXUINT / 2)
+        g_error ("OsmGpsMapTrack point count overflow");
+    new_cap = priv->nodes_cap ? (priv->nodes_cap * 2) : 16;
+    new_nodes = g_new (GSList *, new_cap);
     if (priv->n_nodes > 0) {
         guint first = MIN (priv->n_nodes, priv->nodes_cap - priv->nodes_head);
         memcpy (new_nodes, priv->nodes + priv->nodes_head, first * sizeof (GSList *));

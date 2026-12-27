@@ -238,7 +238,8 @@ void
 osm_gps_map_image_draw (OsmGpsMapImage *object, cairo_t *cr, GdkRectangle *rect)
 {
     OsmGpsMapImagePrivate *priv;
-    gdouble x, y;
+    int xoffset, yoffset;
+    gdouble x,y;
 
     g_return_if_fail (OSM_GPS_MAP_IS_IMAGE (object));
     priv = OSM_GPS_MAP_IMAGE(object)->priv;
@@ -249,23 +250,24 @@ osm_gps_map_image_draw (OsmGpsMapImage *object, cairo_t *cr, GdkRectangle *rect)
         return;
     }
 
-    x = rect->x - (int)(priv->xalign * priv->w);
-    y = rect->y - (int)(priv->yalign * priv->h);
-    rect->width = priv->w;
-    rect->height = priv->h;
+    xoffset =  priv->xalign * priv->w;
+    yoffset =  priv->yalign * priv->h;
+    x = rect->x - xoffset;
+    y = rect->y - yoffset;
 
-    if (priv->rotation != 0.0f) {
-        cairo_translate (cr, x + (priv->w / 2), y + (priv->h / 2));
-        cairo_rotate (cr, deg2rad (priv->rotation));
-        cairo_translate (cr, -(x + (priv->w / 2)), -(y + (priv->h / 2)));
-    }
+    cairo_translate(cr, x+(priv->w/2), y+(priv->h/2));
+    cairo_rotate(cr, deg2rad(priv->rotation));
+    cairo_translate(cr,  -(x+(priv->w/2)), -(y+(priv->h/2)));
+
     gdk_cairo_set_source_pixbuf (cr, priv->pixbuf, x, y);
     cairo_paint (cr);
-    if (priv->rotation != 0.0f) {
-        cairo_translate (cr, x + (priv->w / 2), y + (priv->h / 2));
-        cairo_rotate (cr, -deg2rad (priv->rotation));
-        cairo_translate (cr, -(x + (priv->w / 2)), -(y + (priv->h / 2)));
-    }
+
+    cairo_translate(cr, x+(priv->w/2), y+(priv->h/2));
+    cairo_rotate(cr, -deg2rad(priv->rotation));
+    cairo_translate(cr,  -(x+(priv->w/2)), -(y+(priv->h/2)));
+
+    rect->width = priv->w;
+    rect->height = priv->h;
 }
 
 const OsmGpsMapPoint *
