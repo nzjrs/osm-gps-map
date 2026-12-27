@@ -143,7 +143,7 @@ int                 osm_gps_map_track_n_points(OsmGpsMapTrack* track);
  *
  * Since: 1.1.0
  **/
-void                osm_gps_map_track_insert_point(OsmGpsMapTrack* track, OsmGpsMapPoint* np, int pos);
+void                osm_gps_map_track_insert_point(OsmGpsMapTrack* track, const OsmGpsMapPoint* np, int pos);
 
 /**
  * osm_gps_map_track_get_point:

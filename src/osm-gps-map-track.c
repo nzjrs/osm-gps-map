@@ -327,9 +327,8 @@ int osm_gps_map_track_n_points(OsmGpsMapTrack* track)
 }
 
 void
-osm_gps_map_track_insert_point (OsmGpsMapTrack* track, OsmGpsMapPoint* np, int pos)
+osm_gps_map_track_insert_point (OsmGpsMapTrack* track, const OsmGpsMapPoint* np, int pos)
 {
-    // TODO: const OsmGpsMapPoint * like add_point (1.3)
     g_return_if_fail (OSM_GPS_MAP_IS_TRACK (track));
     g_return_if_fail (np != NULL);
     OsmGpsMapTrackPrivate *priv = track->priv;
