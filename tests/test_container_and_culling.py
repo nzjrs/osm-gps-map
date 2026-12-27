@@ -16,7 +16,7 @@ gi.require_version('Soup', '3.0')
 gi.require_version('OsmGpsMap', '1.0')
 gi.require_foreign('cairo')
 
-from gi.repository import GdkPixbuf, GLib, GObject, Gtk, Soup, OsmGpsMap
+from gi.repository import Gdk, GdkPixbuf, GLib, GObject, Gtk, Soup, OsmGpsMap
 
 
 def _g_object_set_pointer(obj, prop_name, target):
@@ -370,6 +370,51 @@ class TestContainersAndCulling(unittest.TestCase):
 			track_b.set_property("line-width", 9.0)
 			_flush()
 			self.assertGreater(counter.render_calls, before)
+
+			# Reverse order: freeze poly_c -> track_d, then remove poly_d BEFORE poly_c thaws
+			poly_c = OsmGpsMap.MapPolygon()
+			poly_d = OsmGpsMap.MapPolygon()
+			track_d = poly_d.get_track()
+			osm.polygon_add(poly_c)
+			osm.polygon_add(poly_d)
+			poly_c.freeze_notify()
+			_g_object_set_pointer(poly_c, "track", track_d)
+			self.assertTrue(osm.polygon_remove(poly_d))
+			_flush()
+			before = counter.render_calls
+			track_d.set_property("line-width", 8.0)
+			_flush()
+			self.assertGreater(counter.render_calls, before)
+			poly_c.thaw_notify()
+
+			# gps_clear must not disconnect a track also added via track_add
+			gps_tr = osm.gps_get_track()
+			osm.track_add(gps_tr)
+			osm.gps_clear()
+			_flush()
+			before = counter.render_calls
+			gps_tr.set_property("line-width", 6.0)
+			_flush()
+			self.assertGreater(counter.render_calls, before)
+
+			# Active drag on editable polygon point + frozen track swap dropping old track must not UAF
+			poly_drag = OsmGpsMap.MapPolygon()
+			poly_drag.set_property("editable", True)
+			poly_drag.get_track().add_point(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+			osm.polygon_add(poly_drag)
+			_capture_pixbuf(osm, win)
+			sx, sy = osm.convert_geographic_to_screen(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+			press = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
+			press.button = 1
+			press.x, press.y = float(sx), float(sy)
+			osm.emit("button-press-event", press)
+			poly_drag.freeze_notify()
+			_g_object_set_pointer(poly_drag, "track", OsmGpsMap.MapTrack())
+			motion = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
+			motion.state = Gdk.ModifierType.BUTTON1_MASK
+			motion.x, motion.y = float(sx + 10), float(sy + 10)
+			osm.emit("motion-notify-event", motion)
+			poly_drag.thaw_notify()
 
 			# Frozen-notify image pixbuf growth outside viewport must still draw overlapping pixels
 			bg_pb = _capture_pixbuf(osm, win)

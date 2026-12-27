@@ -19,7 +19,10 @@
 #include <gdk/gdk.h>
 
 #include "converter.h"
+#include "private.h"
 #include "osm-gps-map-polygon.h"
+
+G_GNUC_INTERNAL volatile gint _osm_gps_map_polygon_track_gen = 0;
 
 enum
 {
@@ -105,6 +108,7 @@ osm_gps_map_polygon_set_property (GObject      *object,
             if (track != priv->track) {
                 g_clear_object (&priv->track);
                 priv->track = track;
+                g_atomic_int_inc (&_osm_gps_map_polygon_track_gen);
             }
         } break;
         case PROP_SHADED:
