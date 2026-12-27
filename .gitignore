@@ -48,6 +48,7 @@ docs/reference/libosmgpsmap-decl.txt
 docs/reference/libosmgpsmap-undeclared.txt
 docs/reference/libosmgpsmap-undocumented.txt
 docs/reference/libosmgpsmap-unused.txt
+docs/reference/libosmgpsmap.actions
 docs/reference/libosmgpsmap.args
 docs/reference/libosmgpsmap.hierarchy
 docs/reference/libosmgpsmap.interfaces
