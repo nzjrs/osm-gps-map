@@ -353,7 +353,6 @@ G_DEFINE_TYPE_WITH_PRIVATE (OsmGpsMap, osm_gps_map, GTK_TYPE_DRAWING_AREA);
  * Drawing function forward defintions
  */
 static void     center_coord_update (OsmGpsMap *map);
-static gchar    *replace_string(const gchar *src, const gchar *from, const gchar *to);
 static gchar    *replace_map_uri(OsmGpsMap *map, const gchar *uri, int zoom, int x, int y, gboolean random_shard);
 static void     osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, gpointer user_data);
 static void     osm_gps_map_download_tile (OsmGpsMap *map, int zoom, int x, int y, gboolean redraw);
@@ -367,7 +366,7 @@ static void
 cached_tile_free (OsmCachedTile *tile)
 {
     g_object_unref (tile->pixbuf);
-    g_slice_free (OsmCachedTile, tile);
+    g_free (tile);
 }
 
 static void
@@ -630,96 +629,6 @@ osm_gps_map_refresh_is_throttled (OsmGpsMapPrivate *priv, const char *path,
     return TRUE;
 }
 
-/*
- * Description:
- *   Find and replace text within a string.
- *
- * Parameters:
- *   src  (in) - pointer to source string
- *   from (in) - pointer to search text
- *   to   (in) - pointer to replacement text
- *
- * Returns:
- *   Returns a pointer to dynamically-allocated memory containing string
- *   with occurences of the text pointed to by 'from' replaced by with the
- *   text pointed to by 'to'.
- */
-static gchar *
-replace_string(const gchar *src, const gchar *from, const gchar *to)
-{
-    size_t size    = strlen(src) + 1;
-    size_t fromlen = strlen(from);
-    size_t tolen   = strlen(to);
-
-    /* Allocate the first chunk with enough for the original string. */
-    gchar *value = g_malloc(size);
-
-
-    /* We need to return 'value', so let's make a copy to mess around with. */
-    gchar *dst = value;
-
-    if ( value != NULL )
-    {
-        for ( ;; )
-        {
-            /* Try to find the search text. */
-            const gchar *match = g_strstr_len(src, size, from);
-            if ( match != NULL )
-            {
-                gchar *temp;
-                /* Find out how many characters to copy up to the 'match'. */
-                size_t count = match - src;
-
-
-                /* Calculate the total size the string will be after the
-                 * replacement is performed. */
-                size += tolen - fromlen;
-
-                temp = g_realloc(value, size);
-                if ( temp == NULL )
-                {
-                    g_free(value);
-                    return NULL;
-                }
-
-                /* we'll want to return 'value' eventually, so let's point it
-                 * to the memory that we are now working with.
-                 * And let's not forget to point to the right location in
-                 * the destination as well. */
-                dst = temp + (dst - value);
-                value = temp;
-
-                /*
-                 * Copy from the source to the point where we matched. Then
-                 * move the source pointer ahead by the amount we copied. And
-                 * move the destination pointer ahead by the same amount.
-                 */
-                memmove(dst, src, count);
-                src += count;
-                dst += count;
-
-                /* Now copy in the replacement text 'to' at the position of
-                 * the match. Adjust the source pointer by the text we replaced.
-                 * Adjust the destination pointer by the amount of replacement
-                 * text. */
-                memmove(dst, to, tolen);
-                src += fromlen;
-                dst += tolen;
-            }
-            else
-            {
-                /*
-                 * Copy any remaining part of the string. This includes the null
-                 * termination character.
-                 */
-                strcpy(dst, src);
-                break;
-            }
-        }
-    }
-    return value;
-}
-
 static void
 map_convert_coords_to_quadtree_string(OsmGpsMap *map, gint x, gint y, gint zoomlevel,
                                       gchar *buffer, const gchar initial,
@@ -783,74 +692,42 @@ static gchar *
 replace_map_uri(OsmGpsMap *map, const gchar *uri, int zoom, int x, int y, gboolean random_shard)
 {
     OsmGpsMapPrivate *priv = map->priv;
-    char *url;
-    unsigned int i;
+    GString *url = g_string_new (uri);
+    char s[16];
     char location[22];
 
-    i = 1;
-    url = g_strdup(uri);
-    while (i < URI_FLAG_END)
-    {
-        char s[16];
-        char *old;
-
-        old = url;
-        switch(i & priv->uri_format)
-        {
-            case URI_HAS_X:
-                g_snprintf(s, sizeof(s), "%d", x);
-                url = replace_string(url, URI_MARKER_X, s);
-                break;
-            case URI_HAS_Y:
-                g_snprintf(s, sizeof(s), "%d", y);
-                url = replace_string(url, URI_MARKER_Y, s);
-                break;
-            case URI_HAS_Z:
-                g_snprintf(s, sizeof(s), "%d", zoom);
-                url = replace_string(url, URI_MARKER_Z, s);
-                break;
-            case URI_HAS_S:
-                g_snprintf(s, sizeof(s), "%d", priv->max_zoom-zoom);
-                url = replace_string(url, URI_MARKER_S, s);
-                break;
-            case URI_HAS_Q:
-                map_convert_coords_to_quadtree_string(map,x,y,zoom,location,'t',"qrts");
-                url = replace_string(url, URI_MARKER_Q, location);
-                break;
-            case URI_HAS_Q0:
-                map_convert_coords_to_quadtree_string(map,x,y,zoom,location,'\0', "0123");
-                url = replace_string(url, URI_MARKER_Q0, location);
-                //g_debug("FOUND " URI_MARKER_Q0);
-                break;
-            case URI_HAS_YS:
-                //              g_snprintf(s, sizeof(s), "%d", y);
-                //              url = replace_string(url, URI_MARKER_YS, s);
-                g_warning("FOUND " URI_MARKER_YS " NOT IMPLEMENTED");
-                //            retval = g_strdup_printf(repo->url,
-                //                    tilex,
-                //                    (1 << (MAX_ZOOM - zoom)) - tiley - 1,
-                //                    zoom - (MAX_ZOOM - 17));
-                break;
-            case URI_HAS_R:
-                if (random_shard)
-                    g_snprintf(s, sizeof(s), "%d", g_random_int_range(0,4));
-                else
-                    g_snprintf(s, sizeof(s), "0");
-                url = replace_string(url, URI_MARKER_R, s);
-                break;
-            default:
-                break;
-        }
-
-        if (old != url) {
-            g_free(old);
-        }
-
-        i = (i << 1);
-
+    if (priv->uri_format & URI_HAS_X) {
+        g_snprintf (s, sizeof (s), "%d", x);
+        g_string_replace (url, URI_MARKER_X, s, 0);
+    }
+    if (priv->uri_format & URI_HAS_Y) {
+        g_snprintf (s, sizeof (s), "%d", y);
+        g_string_replace (url, URI_MARKER_Y, s, 0);
+    }
+    if (priv->uri_format & URI_HAS_Z) {
+        g_snprintf (s, sizeof (s), "%d", zoom);
+        g_string_replace (url, URI_MARKER_Z, s, 0);
+    }
+    if (priv->uri_format & URI_HAS_S) {
+        g_snprintf (s, sizeof (s), "%d", priv->max_zoom - zoom);
+        g_string_replace (url, URI_MARKER_S, s, 0);
+    }
+    if (priv->uri_format & URI_HAS_Q) {
+        map_convert_coords_to_quadtree_string (map, x, y, zoom, location, 't', "qrts");
+        g_string_replace (url, URI_MARKER_Q, location, 0);
+    }
+    if (priv->uri_format & URI_HAS_Q0) {
+        map_convert_coords_to_quadtree_string (map, x, y, zoom, location, '\0', "0123");
+        g_string_replace (url, URI_MARKER_Q0, location, 0);
+    }
+    if (priv->uri_format & URI_HAS_YS)
+        g_warning ("FOUND " URI_MARKER_YS " NOT IMPLEMENTED");
+    if (priv->uri_format & URI_HAS_R) {
+        g_snprintf (s, sizeof (s), "%d", random_shard ? g_random_int_range (0, 4) : 0);
+        g_string_replace (url, URI_MARKER_R, s, 0);
     }
 
-    return url;
+    return g_string_free (url, FALSE);
 }
 
 static void
@@ -1214,7 +1091,7 @@ osm_gps_map_tile_download_complete (SoupSession *session, GAsyncResult *result, 
             }
 
             if (dl->redraw) {
-                OsmCachedTile *tile = g_slice_new0 (OsmCachedTile);
+                OsmCachedTile *tile = g_new0 (OsmCachedTile, 1);
                 tile->pixbuf = pixbuf;
                 tile->redraw_cycle = priv->redraw_cycle;
                 /* Clear retry throttle only when the disk file was actually updated
@@ -1342,7 +1219,9 @@ osm_gps_map_download_tile_full (OsmGpsMap *map, int zoom, int x, int y,
         return;
     }
 
-    dl->request_uri = replace_map_uri(map, priv->repo_uri, zoom, x, y, TRUE);
+    dl->request_uri = (priv->uri_format & URI_HAS_R)
+        ? replace_map_uri (map, priv->repo_uri, zoom, x, y, TRUE)
+        : g_strdup (dl->uri);
 
     if (g_hash_table_lookup_extended(priv->missing_tiles, dl->request_uri, NULL, NULL)) {
         g_debug("Tile already downloading (or missing)");
@@ -1438,7 +1317,7 @@ osm_gps_map_load_cached_tile (OsmGpsMap *map, int zoom, int x, int y, gboolean *
         pixbuf = gdk_pixbuf_new_from_file (filename, NULL);
         if (pixbuf)
         {
-            tile = g_slice_new0 (OsmCachedTile);
+            tile = g_new0 (OsmCachedTile, 1);
             tile->pixbuf = pixbuf;
             g_hash_table_insert (priv->tile_cache, filename, tile);
             filename = NULL;
