@@ -5,7 +5,9 @@ Changes in master
   * New property: tile-cache-expiry on OsmGpsMap (default 0, off) to refresh stale cached tiles in the background, with a 7-day OSMF minimum on tile.openstreetmap.org (Hubert Kowalski)
   * Behavior change: horizontal wrap-around across the date line for map tiles, overlays, hit-testing, and zoom, keeping get_bbox() longitude bounds monotonic (Hubert Kowalski)
   * Speed up osm_gps_map_image_add() from O(n^2) to O(n) for thousands of markers, honor runtime z-order changes, and fix OsmGpsMapImage leaks (Hubert Kowalski)
+  * Speed up track add, count, remove, and lookup from O(n^2) to O(n), 33x-86x faster on 20000 points, overlay and polygon removal and multi-layer redraws from O(n^2)/O(n^3) to O(n), 8x-14x faster, and offscreen marker and track redraws 21x-30x faster (Hubert Kowalski)
   * API note: osm_gps_map_track_insert_point() now takes a const OsmGpsMapPoint * (binary compatible with 1.2.x; SONAME stays libosmgpsmap-1.0.so.1) (Hubert Kowalski)
+  * Packager note: raise the GLib minimum from 2.16 to 2.70 to match libsoup-3.0 (Hubert Kowalski)
 
 Changes in 1.2.3
 ================
