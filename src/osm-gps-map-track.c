@@ -30,6 +30,7 @@
 
 #include <gdk/gdk.h>
 #include <math.h>
+#include <string.h>
 
 #include "converter.h"
 #include "osm-gps-map-track.h"
@@ -63,6 +64,10 @@ static guint signals[LAST_SIGNAL] = {0,};
 struct _OsmGpsMapTrackPrivate
 {
     GSList *track;
+    GSList **nodes;
+    guint n_nodes;
+    guint nodes_head;
+    guint nodes_cap;
     gboolean visible;
     gfloat linewidth;
     gfloat alpha;
@@ -91,6 +96,28 @@ G_DEFINE_TYPE_WITH_PRIVATE(OsmGpsMapTrack, osm_gps_map_track, G_TYPE_OBJECT)
 #define DEFAULT_HIGHLIGHT_G   (0)
 #define DEFAULT_HIGHLIGHT_B   (0.6)
 #define DEFAULT_HIGHLIGHT_A   (0.6)
+
+static void
+track_nodes_grow (OsmGpsMapTrackPrivate *priv)
+{
+    guint new_cap;
+    GSList **new_nodes;
+
+    if (priv->nodes_cap > G_MAXUINT / 2)
+        g_error ("OsmGpsMapTrack point count overflow");
+    new_cap = priv->nodes_cap ? (priv->nodes_cap * 2) : 16;
+    new_nodes = g_new (GSList *, new_cap);
+    if (priv->n_nodes > 0) {
+        guint first = MIN (priv->n_nodes, priv->nodes_cap - priv->nodes_head);
+        memcpy (new_nodes, priv->nodes + priv->nodes_head, first * sizeof (GSList *));
+        if (first < priv->n_nodes)
+            memcpy (new_nodes + first, priv->nodes, (priv->n_nodes - first) * sizeof (GSList *));
+    }
+    g_free (priv->nodes);
+    priv->nodes = new_nodes;
+    priv->nodes_head = 0;
+    priv->nodes_cap = new_cap;
+}
 
 static OsmGpsMapPoint *
 osm_gps_map_track_resolve_point (OsmGpsMapTrackPrivate *priv,
@@ -169,6 +196,13 @@ osm_gps_map_track_set_property (GObject      *object,
             break;
         case PROP_TRACK:
             priv->track = g_value_get_pointer (value);
+            priv->n_nodes = 0;
+            priv->nodes_head = 0;
+            for (GSList *l = priv->track; l != NULL; l = l->next) {
+                if (priv->n_nodes == priv->nodes_cap)
+                    track_nodes_grow (priv);
+                priv->nodes[priv->n_nodes++] = l;
+            }
             break;
         case PROP_LINE_WIDTH:
             priv->linewidth = g_value_get_float (value);
@@ -212,10 +246,11 @@ osm_gps_map_track_dispose (GObject *object)
 
     if (priv->track) {
         priv->highlight_point = NULL;
-        g_slist_foreach(priv->track, (GFunc) g_free, NULL);
-        g_slist_free(priv->track);
+        g_slist_free_full (priv->track, g_free);
         priv->track = NULL;
     }
+    priv->n_nodes = 0;
+    priv->nodes_head = 0;
 
     G_OBJECT_CLASS (osm_gps_map_track_parent_class)->dispose (object);
 }
@@ -223,6 +258,7 @@ osm_gps_map_track_dispose (GObject *object)
 static void
 osm_gps_map_track_finalize (GObject *object)
 {
+    g_clear_pointer (&OSM_GPS_MAP_TRACK(object)->priv->nodes, g_free);
     G_OBJECT_CLASS (osm_gps_map_track_parent_class)->finalize (object);
 }
 
@@ -402,15 +438,52 @@ osm_gps_map_track_init (OsmGpsMapTrack *self)
     self->priv->highlight_point = NULL;
 }
 
+static void
+track_insert_node (OsmGpsMapTrackPrivate *priv, OsmGpsMapPoint *p, int pos)
+{
+    GSList *node = g_slist_prepend (NULL, p);
+    guint idx = (pos < 0 || (guint)pos > priv->n_nodes) ? priv->n_nodes : (guint)pos;
+    guint mask;
+
+    if (priv->n_nodes == priv->nodes_cap)
+        track_nodes_grow (priv);
+    mask = priv->nodes_cap - 1;
+
+    if (idx > 0) {
+        GSList *prev = priv->nodes[(priv->nodes_head + idx - 1) & mask];
+        node->next = prev->next;
+        prev->next = node;
+    } else {
+        node->next = priv->track;
+        priv->track = node;
+    }
+
+    if (idx == 0) {
+        priv->nodes_head = (priv->nodes_head - 1) & mask;
+        priv->nodes[priv->nodes_head] = node;
+    } else if (idx == priv->n_nodes) {
+        priv->nodes[(priv->nodes_head + priv->n_nodes) & mask] = node;
+    } else if (idx <= priv->n_nodes / 2) {
+        priv->nodes_head = (priv->nodes_head - 1) & mask;
+        for (guint i = 0; i < idx; i++)
+            priv->nodes[(priv->nodes_head + i) & mask] = priv->nodes[(priv->nodes_head + i + 1) & mask];
+        priv->nodes[(priv->nodes_head + idx) & mask] = node;
+    } else {
+        for (guint i = priv->n_nodes; i > idx; i--)
+            priv->nodes[(priv->nodes_head + i) & mask] = priv->nodes[(priv->nodes_head + i - 1) & mask];
+        priv->nodes[(priv->nodes_head + idx) & mask] = node;
+    }
+    priv->n_nodes++;
+}
+
 void
 osm_gps_map_track_add_point (OsmGpsMapTrack *track, const OsmGpsMapPoint *point)
 {
     g_return_if_fail (OSM_GPS_MAP_IS_TRACK (track));
     g_return_if_fail (point != NULL);
-    OsmGpsMapTrackPrivate *priv = track->priv;
 
     OsmGpsMapPoint *p = g_boxed_copy (OSM_TYPE_GPS_MAP_POINT, point);
-    priv->track = g_slist_append (priv->track, p);
+    track_insert_node (track->priv, p, -1);
     g_signal_emit (track, signals[POINT_ADDED], 0, p);
 }
 
@@ -420,18 +493,39 @@ osm_gps_map_track_remove_point(OsmGpsMapTrack* track, int pos)
     OsmGpsMapTrackPrivate *priv;
     GSList *link;
     OsmGpsMapPoint *pgl;
+    guint idx, mask;
 
     g_return_if_fail (OSM_GPS_MAP_IS_TRACK (track));
-    if (pos < 0)
-        return;
-
     priv = track->priv;
-    link = g_slist_nth (priv->track, pos);
-    if (!link)
+    if (pos < 0 || (guint)pos >= priv->n_nodes)
         return;
 
+    idx = (guint)pos;
+    mask = priv->nodes_cap - 1;
+    link = priv->nodes[(priv->nodes_head + idx) & mask];
     pgl = link->data;
-    priv->track = g_slist_delete_link (priv->track, link);
+    if (idx > 0)
+        priv->nodes[(priv->nodes_head + idx - 1) & mask]->next = link->next;
+    else
+        priv->track = link->next;
+    g_slist_free_1 (link);
+
+    if (idx == 0) {
+        priv->nodes_head = (priv->nodes_head + 1) & mask;
+    } else if (idx == priv->n_nodes - 1) {
+        /* tail pop: only n_nodes decrements */
+    } else if (idx < priv->n_nodes / 2) {
+        for (guint i = idx; i > 0; i--)
+            priv->nodes[(priv->nodes_head + i) & mask] = priv->nodes[(priv->nodes_head + i - 1) & mask];
+        priv->nodes_head = (priv->nodes_head + 1) & mask;
+    } else {
+        for (guint i = idx; i + 1 < priv->n_nodes; i++)
+            priv->nodes[(priv->nodes_head + i) & mask] = priv->nodes[(priv->nodes_head + i + 1) & mask];
+    }
+    priv->n_nodes--;
+    if (priv->n_nodes == 0)
+        priv->nodes_head = 0;
+
     if (priv->highlight_point == pgl) {
         priv->highlight_point = NULL;
         g_object_notify (G_OBJECT (track), "highlight-point");
@@ -442,7 +536,7 @@ osm_gps_map_track_remove_point(OsmGpsMapTrack* track, int pos)
 
 int osm_gps_map_track_n_points(OsmGpsMapTrack* track)
 {
-    return g_slist_length(track->priv->track);
+    return (int)track->priv->n_nodes;
 }
 
 void
@@ -450,17 +544,18 @@ osm_gps_map_track_insert_point (OsmGpsMapTrack* track, const OsmGpsMapPoint* np,
 {
     g_return_if_fail (OSM_GPS_MAP_IS_TRACK (track));
     g_return_if_fail (np != NULL);
-    OsmGpsMapTrackPrivate *priv = track->priv;
 
     OsmGpsMapPoint *p = g_boxed_copy (OSM_TYPE_GPS_MAP_POINT, np);
-    priv->track = g_slist_insert (priv->track, p, pos);
+    track_insert_node (track->priv, p, pos);
     g_signal_emit (track, signals[POINT_INSERTED], 0, pos);
 }
 
 OsmGpsMapPoint* osm_gps_map_track_get_point(OsmGpsMapTrack* track, int pos)
 {
     OsmGpsMapTrackPrivate* priv = track->priv;
-    return g_slist_nth_data(priv->track, pos);
+    if (pos < 0 || (guint)pos >= priv->n_nodes)
+        return NULL;
+    return priv->nodes[(priv->nodes_head + (guint)pos) & (priv->nodes_cap - 1)]->data;
 }
 
 
