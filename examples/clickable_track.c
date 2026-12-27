@@ -21,13 +21,18 @@
 #include "osm-gps-map.h"
 #include "converter.h"
 
-void point_clicked(OsmGpsMapTrack *osmgpsmaptrack, OsmGpsMapPoint *point, gpointer user_data);
-
-void
-point_clicked(OsmGpsMapTrack *osmgpsmaptrack, OsmGpsMapPoint *point, gpointer user_data)
+static void
+point_clicked (OsmGpsMapTrack *osmgpsmaptrack, OsmGpsMapPoint *point, gpointer user_data)
 {
-    printf("point at latitude: %.4f and longitude %.4f clicked\n", rad2deg(point->rlat), rad2deg(point->rlon));
-    osm_gps_map_track_set_highlight_point(osmgpsmaptrack, point);
+    g_print ("point at latitude: %.4f and longitude %.4f clicked\n",
+             rad2deg (point->rlat), rad2deg (point->rlon));
+    osm_gps_map_track_set_highlight_point (osmgpsmaptrack, point);
+}
+
+static void
+point_changed (OsmGpsMapTrack *osmgpsmaptrack, gint pos, gpointer user_data)
+{
+    g_print ("point %d has changed\n", pos);
 }
 
 int
@@ -39,7 +44,7 @@ main (int argc, char *argv[])
     gtk_init(&argc, &argv);
 
     window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(window), "Window");
+    gtk_window_set_title(GTK_WINDOW(window), "Clickable track");
     g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
 
     map = g_object_new(OSM_TYPE_GPS_MAP, NULL);
@@ -63,10 +68,12 @@ main (int argc, char *argv[])
     osm_gps_map_point_free(p3);
     osm_gps_map_point_free(p4);
 
-    g_object_set(track, "clickable", TRUE, NULL);
+    g_object_set(track, "clickable", TRUE, "editable", TRUE, NULL);
     g_signal_connect(track, "point-clicked", G_CALLBACK(point_clicked), NULL);
+    g_signal_connect(track, "point-changed", G_CALLBACK(point_changed), NULL);
 
     osm_gps_map_track_add(map, track);
+    g_object_unref(track);
 
     gtk_widget_show(GTK_WIDGET(map));
     gtk_widget_show(window);
