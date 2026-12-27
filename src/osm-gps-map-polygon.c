@@ -136,7 +136,10 @@ osm_gps_map_polygon_dispose (GObject *object)
 {
     g_return_if_fail (OSM_GPS_MAP_IS_POLYGON (object));
     OsmGpsMapPolygon* poly = OSM_GPS_MAP_POLYGON(object);
-    g_clear_object(&poly->priv->track);
+    if (poly->priv->track) {
+        g_clear_object(&poly->priv->track);
+        g_atomic_int_inc (&_osm_gps_map_polygon_track_gen);
+    }
 
     G_OBJECT_CLASS (osm_gps_map_polygon_parent_class)->dispose (object);
 }

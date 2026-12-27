@@ -255,15 +255,17 @@ osm_gps_map_image_draw (OsmGpsMapImage *object, cairo_t *cr, GdkRectangle *rect)
     rect->height = priv->h;
 
     if (priv->rotation != 0.0f) {
-        cairo_save (cr);
         cairo_translate (cr, x + (priv->w / 2), y + (priv->h / 2));
         cairo_rotate (cr, deg2rad (priv->rotation));
         cairo_translate (cr, -(x + (priv->w / 2)), -(y + (priv->h / 2)));
     }
     gdk_cairo_set_source_pixbuf (cr, priv->pixbuf, x, y);
     cairo_paint (cr);
-    if (priv->rotation != 0.0f)
-        cairo_restore (cr);
+    if (priv->rotation != 0.0f) {
+        cairo_translate (cr, x + (priv->w / 2), y + (priv->h / 2));
+        cairo_rotate (cr, -deg2rad (priv->rotation));
+        cairo_translate (cr, -(x + (priv->w / 2)), -(y + (priv->h / 2)));
+    }
 }
 
 const OsmGpsMapPoint *

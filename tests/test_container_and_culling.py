@@ -167,6 +167,34 @@ class TestContainersAndCulling(unittest.TestCase):
 		self.assertEqual(track.n_points(), 21)
 		self.assertIsNone(track.get_highlight_point())
 
+		# Sliding-window ring wraparound: prepend, pop-front, middle insert/remove across growth
+		ring = OsmGpsMap.MapTrack()
+		model = []
+		for i in range(40):
+			p = OsmGpsMap.MapPoint.new_degrees(float(i), -float(i))
+			ring.add_point(p)
+			model.append(p.rlat)
+			if len(model) > 10:
+				ring.remove_point(0)
+				model.pop(0)
+		for i in range(100, 112):
+			p = OsmGpsMap.MapPoint.new_degrees(float(i), 0.0)
+			ring.insert_point(p, 0)
+			model.insert(0, p.rlat)
+		for idx, val in [(3, 200.0), (len(model) - 2, 201.0)]:
+			p = OsmGpsMap.MapPoint.new_degrees(val, 0.0)
+			ring.insert_point(p, idx)
+			model.insert(idx, p.rlat)
+		for idx in [2, len(model) - 3]:
+			ring.remove_point(idx)
+			model.pop(idx)
+		self.assertEqual(ring.n_points(), len(model))
+		slist = ring.get_points()
+		self.assertEqual(len(slist), len(model))
+		for i, exp in enumerate(model):
+			self.assertAlmostEqual(ring.get_point(i).rlat, exp, places=6)
+			self.assertAlmostEqual(slist[i].rlat, exp, places=6)
+
 	def test_image_remove_after_sort_and_duplicate_overlay_lifecycle(self):
 		osm, win = _make_offscreen_map(zoom=4)
 		try:
@@ -401,6 +429,18 @@ class TestContainersAndCulling(unittest.TestCase):
 			fresh_track.set_property("line-width", 4.5)
 			_flush()
 			self.assertGreater(counter.render_calls, before)
+
+			# Disposing an attached polygon clears its track and stops redraws from that detached track
+			poly_disp = OsmGpsMap.MapPolygon()
+			disp_track = poly_disp.get_track()
+			osm.polygon_add(poly_disp)
+			_flush()
+			poly_disp.run_dispose()
+			_flush()
+			before = counter.render_calls
+			disp_track.set_property("line-width", 5.5)
+			_flush()
+			self.assertEqual(counter.render_calls, before)
 
 			# gps_clear must not disconnect a track also added via track_add
 			gps_tr = osm.gps_get_track()
