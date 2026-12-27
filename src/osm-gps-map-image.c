@@ -100,22 +100,29 @@ osm_gps_map_image_set_property (GObject      *object,
     OsmGpsMapImagePrivate *priv = OSM_GPS_MAP_IMAGE(object)->priv;
     switch (property_id)
     {
-        case PROP_PIXBUF:
-            if (priv->pixbuf)
-                g_object_unref (priv->pixbuf);
+        case PROP_PIXBUF: {
+            GdkPixbuf *old = priv->pixbuf;
             priv->pixbuf = g_value_dup_object (value);
-            priv->w = gdk_pixbuf_get_width(priv->pixbuf);
-            priv->h = gdk_pixbuf_get_height(priv->pixbuf);
-            break;
+            if (priv->pixbuf) {
+                priv->w = gdk_pixbuf_get_width(priv->pixbuf);
+                priv->h = gdk_pixbuf_get_height(priv->pixbuf);
+            } else {
+                priv->w = 0;
+                priv->h = 0;
+            }
+            g_clear_object (&old);
+            } break;
         case PROP_X_ALIGN:
             priv->xalign = g_value_get_float (value);
             break;
         case PROP_Y_ALIGN:
             priv->yalign = g_value_get_float (value);
             break;
-        case PROP_POINT:
+        case PROP_POINT: {
+            OsmGpsMapPoint *old = priv->pt;
             priv->pt = g_value_dup_boxed (value);
-            break;
+            g_clear_pointer (&old, osm_gps_map_point_free);
+            } break;
         case PROP_Z_ORDER:
             priv->zorder = g_value_get_int (value);
             break;
@@ -132,8 +139,7 @@ osm_gps_map_image_dispose (GObject *object)
 {
     OsmGpsMapImagePrivate *priv = OSM_GPS_MAP_IMAGE(object)->priv;
 
-    if (priv->pixbuf)
-        g_object_unref (priv->pixbuf);
+    g_clear_object (&priv->pixbuf);
 
     G_OBJECT_CLASS (osm_gps_map_image_parent_class)->dispose (object);
 }
@@ -141,6 +147,10 @@ osm_gps_map_image_dispose (GObject *object)
 static void
 osm_gps_map_image_finalize (GObject *object)
 {
+    OsmGpsMapImagePrivate *priv = OSM_GPS_MAP_IMAGE(object)->priv;
+
+    g_clear_pointer (&priv->pt, osm_gps_map_point_free);
+
     G_OBJECT_CLASS (osm_gps_map_image_parent_class)->finalize (object);
 }
 
@@ -232,6 +242,12 @@ osm_gps_map_image_draw (OsmGpsMapImage *object, cairo_t *cr, GdkRectangle *rect)
 
     g_return_if_fail (OSM_GPS_MAP_IS_IMAGE (object));
     priv = OSM_GPS_MAP_IMAGE(object)->priv;
+
+    if (!priv->pixbuf) {
+        rect->width = 0;
+        rect->height = 0;
+        return;
+    }
 
     xoffset =  priv->xalign * priv->w;
     yoffset =  priv->yalign * priv->h;

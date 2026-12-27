@@ -206,7 +206,7 @@ struct _OsmGpsMapPrivate
 
     //additional images or tracks added to the map
     GSList *tracks;
-    GSList *images;
+    GQueue images;
     GSList *polygons;
 
     //Used for storing the joined tiles
@@ -257,6 +257,7 @@ struct _OsmGpsMapPrivate
     guint is_fullscreen : 1;
     guint is_google : 1;
     guint is_dragging_point : 1;
+    guint images_dirty : 1;
 };
 
 typedef struct
@@ -332,6 +333,9 @@ static void     osm_gps_map_tile_download_complete (SoupSession *session, GAsync
 static void     osm_gps_map_download_tile (OsmGpsMap *map, int zoom, int x, int y, gboolean redraw);
 static void     osm_gps_map_download_tile_full (OsmGpsMap *map, int zoom, int x, int y, gboolean redraw, gboolean explicit);
 static GdkPixbuf* osm_gps_map_render_tile_upscaled (OsmGpsMap *map, GdkPixbuf *tile, int tile_zoom, int zoom, int x, int y);
+static void     on_image_changed (OsmGpsMapImage *image, GParamSpec *pspec, OsmGpsMap *map);
+static gint     osm_gps_map_image_z_compare (gconstpointer item1, gconstpointer item2, gpointer user_data);
+static void     osm_gps_map_clear_images (OsmGpsMap *map);
 
 static void
 cached_tile_free (OsmCachedTile *tile)
@@ -635,18 +639,26 @@ draw_white_rectangle(cairo_t *cr, double x, double y, double width, double heigh
 static void
 osm_gps_map_print_images (OsmGpsMap *map, cairo_t *cr)
 {
-    GSList *list;
+    GList *list;
     int min_x = 0,min_y = 0,max_x = 0,max_y = 0;
     int map_x0, map_y0;
     OsmGpsMapPrivate *priv = map->priv;
 
+    if (priv->images_dirty) {
+        g_queue_sort (&priv->images, osm_gps_map_image_z_compare, NULL);
+        priv->images_dirty = FALSE;
+    }
+
     map_x0 = priv->map_x - EXTRA_BORDER;
     map_y0 = priv->map_y - EXTRA_BORDER;
-    for(list = priv->images; list != NULL; list = list->next)
+    for(list = priv->images.head; list != NULL; list = list->next)
     {
         GdkRectangle loc;
         OsmGpsMapImage *im = OSM_GPS_MAP_IMAGE(list->data);
         const OsmGpsMapPoint *pt = osm_gps_map_image_get_point(im);
+
+        if (!pt)
+            continue;
 
         /* pixel_x,y, offsets */
         loc.x = lon2pixel(priv->map_zoom, pt->rlon) - map_x0;
@@ -2185,7 +2197,8 @@ osm_gps_map_init (OsmGpsMap *object)
 
     priv->tracks = NULL;
     priv->polygons = NULL;
-    priv->images = NULL;
+    g_queue_init (&priv->images);
+    priv->images_dirty = FALSE;
     priv->layers = NULL;
 
     priv->drag_counter = 0;
@@ -2405,7 +2418,7 @@ osm_gps_map_dispose (GObject *object)
     g_clear_pointer(&priv->tile_cache, g_hash_table_destroy);
 
     /* images and layers contain GObjects which need unreffing, so free here */
-    gslist_of_gobjects_free(&priv->images);
+    osm_gps_map_clear_images (map);
     gslist_of_gobjects_free(&priv->layers);
     for (GSList *l = priv->tracks; l != NULL; l = l->next)
         disconnect_track_signals(l->data, map);
@@ -4366,7 +4379,28 @@ osm_gps_map_image_add_z (OsmGpsMap *map, float latitude, float longitude, GdkPix
 static void
 on_image_changed (OsmGpsMapImage *image, GParamSpec *pspec, OsmGpsMap *map)
 {
+    if (!pspec || g_strcmp0 (pspec->name, "z-order") == 0)
+        map->priv->images_dirty = TRUE;
     osm_gps_map_map_redraw_idle (map);
+}
+
+static void
+osm_gps_map_clear_images (OsmGpsMap *map)
+{
+    OsmGpsMapPrivate *priv = map->priv;
+    GList *head = priv->images.head;
+    GList *l;
+
+    g_queue_init (&priv->images);
+    priv->images_dirty = FALSE;
+
+    for (l = head; l != NULL; l = l->next) {
+        g_signal_handlers_disconnect_by_func (l->data,
+                                              G_CALLBACK (on_image_changed),
+                                              map);
+        g_object_unref (l->data);
+    }
+    g_list_free (head);
 }
 
 /**
@@ -4390,12 +4424,18 @@ osm_gps_map_image_add_with_alignment (OsmGpsMap *map, float latitude, float long
 }
 
 static gint
-osm_gps_map_image_z_compare(gconstpointer item1, gconstpointer item2)
+osm_gps_map_image_z_compare (gconstpointer item1,
+                             gconstpointer item2,
+                             gpointer      user_data)
 {
-    gint z1 = osm_gps_map_image_get_zorder(OSM_GPS_MAP_IMAGE(item1));
-    gint z2 = osm_gps_map_image_get_zorder(OSM_GPS_MAP_IMAGE(item2));
+    gint z1 = osm_gps_map_image_get_zorder (OSM_GPS_MAP_IMAGE (item1));
+    gint z2 = osm_gps_map_image_get_zorder (OSM_GPS_MAP_IMAGE (item2));
 
-    return(z1 - z2 + 1);
+    if (z1 < z2)
+        return -1;
+    if (z1 > z2)
+        return 1;
+    return 0;
 }
 
 /**
@@ -4416,22 +4456,31 @@ osm_gps_map_image_z_compare(gconstpointer item1, gconstpointer item2)
 OsmGpsMapImage *
 osm_gps_map_image_add_with_alignment_z (OsmGpsMap *map, float latitude, float longitude, GdkPixbuf *image, float xalign, float yalign, gint zorder)
 {
+    OsmGpsMapPrivate *priv;
     OsmGpsMapImage *im;
-    OsmGpsMapPoint pt;
+    OsmGpsMapPoint pt = { 0 };
 
     g_return_val_if_fail (OSM_GPS_MAP_IS_MAP (map), NULL);
+    priv = map->priv;
     pt.rlat = deg2rad(latitude);
     pt.rlon = deg2rad(longitude);
 
     im = g_object_new (OSM_TYPE_GPS_MAP_IMAGE, "pixbuf", image, "x-align", xalign, "y-align", yalign, "point", &pt, "z-order", zorder, NULL);
-    g_signal_connect(im, "notify",
-                    G_CALLBACK(on_image_changed), map);
+    if (!priv->is_disposed) {
+        /* Explicit disconnect on remove/clear/dispose avoids O(n^2) GLib weak-ref teardown on map. */
+        g_signal_connect (im, "notify",
+                          G_CALLBACK (on_image_changed), map);
 
-    map->priv->images = g_slist_insert_sorted(map->priv->images, im,
-                                              (GCompareFunc) osm_gps_map_image_z_compare);
-    osm_gps_map_map_redraw_idle(map);
+        if (!priv->images_dirty && priv->images.tail != NULL) {
+            gint tail_z = osm_gps_map_image_get_zorder (OSM_GPS_MAP_IMAGE (priv->images.tail->data));
+            if (osm_gps_map_image_get_zorder (im) < tail_z)
+                priv->images_dirty = TRUE;
+        }
+        g_queue_push_tail (&priv->images, im);
+        osm_gps_map_map_redraw_idle (map);
 
-    g_object_ref(im);
+        g_object_ref (im);
+    }
     return im;
 }
 
@@ -4449,14 +4498,28 @@ osm_gps_map_image_add_with_alignment_z (OsmGpsMap *map, float latitude, float lo
 gboolean
 osm_gps_map_image_remove (OsmGpsMap *map, OsmGpsMapImage *image)
 {
-    GSList *data;
+    OsmGpsMapPrivate *priv;
+    GList *link;
+    gboolean found;
 
     g_return_val_if_fail (OSM_GPS_MAP_IS_MAP (map), FALSE);
     g_return_val_if_fail (image != NULL, FALSE);
 
-    data = gslist_remove_one_gobject (&map->priv->images, G_OBJECT(image));
-    osm_gps_map_map_redraw_idle(map);
-    return data != NULL;
+    priv = map->priv;
+    g_object_ref (map);
+    link = g_queue_find (&priv->images, image);
+    found = (link != NULL);
+    if (found) {
+        g_queue_delete_link (&priv->images, link);
+        g_signal_handlers_disconnect_by_func (image,
+                                              G_CALLBACK (on_image_changed),
+                                              map);
+        g_object_unref (image);
+    }
+    if (!priv->is_disposed)
+        osm_gps_map_map_redraw_idle(map);
+    g_object_unref (map);
+    return found;
 }
 
 /**
@@ -4472,8 +4535,11 @@ osm_gps_map_image_remove_all (OsmGpsMap *map)
 {
     g_return_if_fail (OSM_GPS_MAP_IS_MAP (map));
 
-    gslist_of_gobjects_free(&map->priv->images);
-    osm_gps_map_map_redraw_idle(map);
+    g_object_ref (map);
+    osm_gps_map_clear_images (map);
+    if (!map->priv->is_disposed)
+        osm_gps_map_map_redraw_idle(map);
+    g_object_unref (map);
 }
 
 /**
