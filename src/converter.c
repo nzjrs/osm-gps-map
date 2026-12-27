@@ -80,13 +80,21 @@ int
 lon2pixel(  int zoom,
             float lon)
 {
+    double dlon = lon;
     int pixel_x;
+
+    /* (float)M_PI rounds slightly above double M_PI, pushing +-180 deg past
+     * [0, world_px] at high zoom; snap exact float +-M_PI back to +-M_PI. */
+    if (lon == (float)M_PI)
+        dlon = M_PI;
+    else if (lon == -(float)M_PI)
+        dlon = -M_PI;
 
     /* the formula is
      *
      * pixel_x = (2^zoom * TILESIZE * lon) / 2PI + (2^zoom * TILESIZE) / 2
      */
-    pixel_x = (int)(( lon * TILESIZE * (1 << zoom) ) / (2*M_PI)) +
+    pixel_x = (int)(( dlon * TILESIZE * (1 << zoom) ) / (2*M_PI)) +
         ( (1 << zoom) * (TILESIZE/2) );
     return pixel_x;
 }
