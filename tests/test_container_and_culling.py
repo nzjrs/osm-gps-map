@@ -335,8 +335,9 @@ class TestContainersAndCulling(unittest.TestCase):
 			_flush()
 
 	def test_high_zoom_and_dateline_edge_culling(self):
-		# Zoom 20 near high latitude (where pixel2lat float ulp is largest) + dateline wrap
-		for zoom, clat, clon in [(20, 60.0, 10.0), (19, -55.0, 179.99), (6, 0.0, 180.0)]:
+		# Zoom 20 near high latitude (where pixel2lat float ulp is largest), dateline wrap,
+		# and polar viewports entirely beyond the Mercator tile grid (y < 0 and y > world_px)
+		for zoom, clat, clon in [(20, 60.0, 10.0), (19, -55.0, 179.99), (6, 0.0, 180.0), (10, 86.0, 0.0), (10, -86.0, 0.0)]:
 			osm_bg, win_bg = _make_offscreen_map(zoom=zoom, lat=clat, lon=clon, size=200)
 			osm_ref, win_ref = _make_offscreen_map(zoom=zoom, lat=clat, lon=clon, size=200)
 			osm_big, win_big = _make_offscreen_map(zoom=zoom, lat=clat, lon=clon, size=200)

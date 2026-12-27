@@ -762,12 +762,13 @@ static void
 viewport_rlat_bounds (int zoom, gint64 world_px, gint64 y_top, gint64 y_bot,
                       float *min_rlat, float *max_rlat)
 {
-    *max_rlat = (y_top <= 0) ? G_MAXFLOAT
-        : (y_top >= world_px) ? -G_MAXFLOAT
-        : pixel2lat (zoom, (int)y_top);
-    *min_rlat = (y_bot >= world_px) ? -G_MAXFLOAT
-        : (y_bot <= 0) ? G_MAXFLOAT
-        : pixel2lat (zoom, (int)y_bot);
+    if (y_bot <= 0 || y_top >= world_px) {
+        *min_rlat = -G_MAXFLOAT;
+        *max_rlat = G_MAXFLOAT;
+        return;
+    }
+    *max_rlat = (y_top <= 0) ? G_MAXFLOAT : pixel2lat (zoom, (int)y_top);
+    *min_rlat = (y_bot >= world_px) ? -G_MAXFLOAT : pixel2lat (zoom, (int)y_bot);
 }
 
 static gpointer
@@ -3055,8 +3056,10 @@ osm_gps_map_dispose (GObject *object)
     {
         GList *polys = priv->polygons.head;
         g_queue_init (&priv->polygons);
-        for (GList *l = polys; l != NULL; l = l->next)
+        for (GList *l = polys; l != NULL; l = l->next) {
+            _osm_gps_map_polygon_attach (l->data, -1);
             g_signal_handlers_disconnect_by_func (l->data, G_CALLBACK (on_polygon_changed), map);
+        }
         g_list_free_full (polys, g_object_unref);
     }
 
@@ -5087,6 +5090,7 @@ osm_gps_map_polygon_add (OsmGpsMap *map, OsmGpsMapPolygon *poly)
     connect_track_signals (track, map);
     poly_track_count_add (priv, track, 1);
     queue_index_add (&priv->polygons, &priv->poly_links, poly);
+    _osm_gps_map_polygon_attach (poly, 1);
     osm_gps_map_map_redraw_idle(map);
 }
 
@@ -5109,6 +5113,7 @@ osm_gps_map_polygon_remove_all(OsmGpsMap *map)
     for (GList *l = removed; l != NULL; l = l->next) {
         OsmGpsMapTrack *tracked = priv->poly_tracks ? g_hash_table_lookup (priv->poly_tracks, l->data) : NULL;
         OsmGpsMapTrack *live = osm_gps_map_polygon_get_track (l->data);
+        _osm_gps_map_polygon_attach (l->data, -1);
         g_signal_handlers_disconnect_by_func (l->data, G_CALLBACK (on_polygon_changed), map);
         if (tracked && !map_references_track (priv, tracked)) {
             cancel_point_drag (priv, tracked);
@@ -5142,6 +5147,7 @@ osm_gps_map_polygon_remove(OsmGpsMap *map, OsmGpsMapPolygon *poly)
     found = queue_index_remove (&priv->polygons, &priv->poly_links, poly, &still_present);
     if (found) {
         OsmGpsMapTrack *tracked = priv->poly_tracks ? g_hash_table_lookup (priv->poly_tracks, poly) : NULL;
+        _osm_gps_map_polygon_attach (poly, -1);
         poly_track_count_add (priv, tracked, -1);
         if (!still_present) {
             if (priv->poly_tracks)

@@ -66,6 +66,7 @@
 #define OSM_EQ_RADIUS   (6378137.0)
 
 G_GNUC_INTERNAL int _osm_gps_map_image_max_pad (OsmGpsMapImage *image);
+G_GNUC_INTERNAL void _osm_gps_map_polygon_attach (OsmGpsMapPolygon *poly, int delta);
 G_GNUC_INTERNAL extern volatile gint _osm_gps_map_polygon_track_gen;
 
 #endif /* _PRIVATE_H_ */

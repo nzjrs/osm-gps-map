@@ -39,6 +39,7 @@ enum
 struct _OsmGpsMapPolygonPrivate
 {
     OsmGpsMapTrack* track;
+    volatile gint attached_maps;
 	gboolean visible;
     gboolean editable;
 	gboolean shaded;
@@ -108,7 +109,8 @@ osm_gps_map_polygon_set_property (GObject      *object,
             if (track != priv->track) {
                 g_clear_object (&priv->track);
                 priv->track = track;
-                g_atomic_int_inc (&_osm_gps_map_polygon_track_gen);
+                if (g_atomic_int_get (&priv->attached_maps) > 0)
+                    g_atomic_int_inc (&_osm_gps_map_polygon_track_gen);
             }
         } break;
         case PROP_SHADED:
@@ -138,10 +140,17 @@ osm_gps_map_polygon_dispose (GObject *object)
     OsmGpsMapPolygon* poly = OSM_GPS_MAP_POLYGON(object);
     if (poly->priv->track) {
         g_clear_object(&poly->priv->track);
-        g_atomic_int_inc (&_osm_gps_map_polygon_track_gen);
+        if (g_atomic_int_get (&poly->priv->attached_maps) > 0)
+            g_atomic_int_inc (&_osm_gps_map_polygon_track_gen);
     }
 
     G_OBJECT_CLASS (osm_gps_map_polygon_parent_class)->dispose (object);
+}
+
+G_GNUC_INTERNAL void
+_osm_gps_map_polygon_attach (OsmGpsMapPolygon *poly, int delta)
+{
+    g_atomic_int_add (&poly->priv->attached_maps, delta);
 }
 
 static void
