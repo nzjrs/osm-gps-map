@@ -8,7 +8,8 @@ import cairo
 import io
 
 os.environ["GSETTINGS_BACKEND"] = "memory"
-os.environ["GIO_USE_PROXY_RESOLVER"] = "dummy"
+if os.name == "nt":
+	os.environ["GIO_USE_PROXY_RESOLVER"] = "dummy"
 
 import gi
 gi.require_version('OsmGpsMap', '1.0')
@@ -2032,35 +2033,18 @@ class TestOsmGpsMap(unittest.TestCase):
 		self.osm.image_remove_all()
 
 	def test_image_formats_render(self):
-		# Issue #14: verify images in supported GdkPixbuf formats (PNG with and
-		# without alpha, JPEG, and other writable formats such as BMP/ICO/TIFF)
-		# load from disk, render onto the map at the right location with proper
-		# alpha compositing, and clear cleanly on image_remove().
-		writable = {
-			fmt.get_name()
-			for fmt in GdkPixbuf.Pixbuf.get_formats()
-			if fmt.is_writable()
-		}
-		self.assertIn("png", writable)
-		self.assertIn("jpeg", writable)
+		# Issue #14: verify real on-disk images (PNG, JPEG, ICO, BMP) load,
+		# render over map tiles with proper alpha compositing, and clear on remove.
+		readable = {fmt.get_name() for fmt in GdkPixbuf.Pixbuf.get_formats()}
+		for fmt in ("png", "jpeg", "ico", "bmp"):
+			self.assertIn(fmt, readable)
 
-		tmp_dir = tempfile.TemporaryDirectory(prefix="osm-gps-map-img-")
-		self.addCleanup(tmp_dir.cleanup)
-
-		# Solid-blue zoom-1 tiles so transparent borders are distinguishable
-		# from the green marker center, red marker border, and black/white.
-		tile = cairo.ImageSurface(cairo.FORMAT_RGB24, 256, 256)
-		tcr = cairo.Context(tile)
-		tcr.set_source_rgb(0, 0, 1)
-		tcr.paint()
-		for tx in (0, 1):
-			for ty in (0, 1):
-				tpath = os.path.join(tmp_dir.name, "1", str(tx), "%d.png" % ty)
-				os.makedirs(os.path.dirname(tpath), exist_ok=True)
-				tile.write_to_png(tpath)
-
+		examples_dir = os.path.join(
+			os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+			"examples",
+		)
 		osm = OsmGpsMap.Map(user_agent="test/0.1",
-				    tile_cache=tmp_dir.name,
+				    tile_cache=self._red_tile_cache(),
 				    auto_download=False)
 		window = Gtk.OffscreenWindow()
 		self.addCleanup(window.destroy)
@@ -2070,14 +2054,18 @@ class TestOsmGpsMap(unittest.TestCase):
 		osm.set_center_and_zoom(0.0, 0.0, 1)
 		window.show_all()
 
-		def is_blue(rgb):
-			return rgb is not None and rgb[0] < 50 and rgb[1] < 50 and rgb[2] > 200
-
-		def is_green(rgb):
-			return rgb is not None and rgb[0] < 50 and rgb[1] > 200 and rgb[2] < 50
-
 		def is_red(rgb):
 			return rgb is not None and rgb[0] > 200 and rgb[1] < 50 and rgb[2] < 50
+
+		def is_yellow(rgb):
+			return rgb is not None and rgb[0] > 200 and rgb[1] > 200 and rgb[2] < 150
+
+		def is_white(rgb):
+			return rgb is not None and rgb[0] > 200 and rgb[1] > 200 and rgb[2] > 200
+
+		def is_blended_edge(rgb):
+			# RGBA (177,176,7,97) over red (255,0,0) blends to ~(225,67,3).
+			return rgb is not None and rgb[0] > 190 and 40 <= rgb[1] <= 120 and rgb[2] < 40
 
 		def sample_pixels(pred):
 			deadline = GLib.get_monotonic_time() + 1000000
@@ -2091,101 +2079,64 @@ class TestOsmGpsMap(unittest.TestCase):
 				sx, sy = osm.convert_geographic_to_screen(pt)
 				if not (24 <= sx < pixbuf.get_width() - 24 and 24 <= sy < pixbuf.get_height() - 24):
 					continue
-				pixels = pixbuf.get_pixels()
-				nch = pixbuf.get_n_channels()
-				row = pixbuf.get_rowstride()
-				def at(dx, dy):
-					i = int(sy + dy) * row + int(sx + dx) * nch
-					return (pixels[i], pixels[i + 1], pixels[i + 2])
-				# center (0,0) inside 16x16 inner square, border (+12,0) inside
-				# 32x32 outer ring, outside (+24,0) outside the marker.
-				samples = (at(0, 0), at(12, 0), at(24, 0))
+				# 24x24 poi.* centered at (sx, sy):
+				# (0,0) -> image (12,12) yellow center,
+				# (-10,-10) -> image (2,2) transparent in png/ico, white in jpg/bmp,
+				# (-2,-10) -> image (10,2) partial alpha in png/ico,
+				# (+20,0) -> outside the marker.
+				samples = (
+					self._pixel(pixbuf, int(sx), int(sy)),
+					self._pixel(pixbuf, int(sx - 10), int(sy - 10)),
+					self._pixel(pixbuf, int(sx - 2), int(sy - 10)),
+					self._pixel(pixbuf, int(sx + 20), int(sy)),
+				)
 				if pred(*samples):
 					break
 			return samples
 
-		def make_source_pixbuf(has_alpha):
-			# 32x32 aligned to 8x8 blocks (avoiding JPEG ringing):
-			# inner 16x16 [8..23] is opaque green; outer ring is red with
-			# alpha=0 when has_alpha=True (catches ignored-alpha bugs).
-			size = 32
-			nch = 4 if has_alpha else 3
-			buf = bytearray(size * size * nch)
-			for y in range(size):
-				for x in range(size):
-					i = (y * size + x) * nch
-					if 8 <= x < 24 and 8 <= y < 24:
-						buf[i:i + 3] = b"\x00\xff\x00"
-						if has_alpha:
-							buf[i + 3] = 255
-					else:
-						buf[i:i + 3] = b"\xff\x00\x00"
-						if has_alpha:
-							buf[i + 3] = 0
-			return GdkPixbuf.Pixbuf.new_from_bytes(
-				GLib.Bytes.new(bytes(buf)),
-				GdkPixbuf.Colorspace.RGB,
-				has_alpha,
-				8,
-				size,
-				size,
-				size * nch,
-			)
-
-		# Baseline: before adding any image, all three sample points are blue tile.
-		baseline = sample_pixels(lambda c, b, o: is_blue(c) and is_blue(b) and is_blue(o))
+		baseline = sample_pixels(lambda c, k, e, o: is_red(c) and is_red(k) and is_red(o))
 		self.assertIsNotNone(baseline)
-		self.assertTrue(is_blue(baseline[0]), f"expected blue baseline center, got {baseline}")
-		self.assertTrue(is_blue(baseline[1]), f"expected blue baseline border, got {baseline}")
-		self.assertTrue(is_blue(baseline[2]), f"expected blue baseline outside, got {baseline}")
+		self.assertTrue(is_red(baseline[0]), f"expected red baseline center, got {baseline}")
+		self.assertTrue(is_red(baseline[1]), f"expected red baseline corner, got {baseline}")
+		self.assertTrue(is_red(baseline[3]), f"expected red baseline outside, got {baseline}")
 
-		cases = [
-			("png", True),
-			("png", False),
-			("jpeg", False),
-			("bmp", False),
-			("ico", True),
-			("tiff", True),
-		]
-		tested = set()
-		for fmt, has_alpha in cases:
-			if fmt not in writable:
-				continue
-			tested.add(fmt)
-			with self.subTest(fmt=fmt, has_alpha=has_alpha):
-				path = os.path.join(tmp_dir.name, f"marker_{has_alpha}.{fmt}")
-				make_source_pixbuf(has_alpha).savev(path, fmt, [], [])
-
+		cases = (
+			("poi.png", "png", True),
+			("poi.jpg", "jpeg", False),
+			("poi.ico", "ico", True),
+			("poi.bmp", "bmp", False),
+		)
+		for filename, fmt, has_alpha in cases:
+			with self.subTest(file=filename, fmt=fmt, has_alpha=has_alpha):
+				path = os.path.join(examples_dir, filename)
+				self.assertTrue(os.path.isfile(path), f"missing example asset: {path}")
 				marker = GdkPixbuf.Pixbuf.new_from_file(path)
-				self.assertEqual((marker.get_width(), marker.get_height()), (32, 32))
+				self.assertEqual((marker.get_width(), marker.get_height()), (24, 24))
 				self.assertEqual(marker.get_has_alpha(), has_alpha)
 
 				im = osm.image_add(0.0, 0.0, marker)
 				removed = False
 				try:
-					drawn = sample_pixels(lambda c, b, o: is_green(c))
+					drawn = sample_pixels(lambda c, k, e, o: is_yellow(c))
 					self.assertIsNotNone(drawn)
-					center, border, outside = drawn
-					self.assertTrue(is_green(center), f"{fmt} alpha={has_alpha}: expected green center, got {center}")
+					center, corner, edge, outside = drawn
+					self.assertTrue(is_yellow(center), f"{filename}: expected yellow center, got {center}")
 					if has_alpha:
-						# Transparent outer ring (RGB=red, A=0) must reveal blue tile.
-						self.assertTrue(is_blue(border), f"{fmt} alpha={has_alpha}: expected blue transparent border, got {border}")
+						self.assertTrue(is_red(corner), f"{filename}: expected red transparent pixel (2,2), got {corner}")
+						self.assertTrue(is_blended_edge(edge), f"{filename}: expected alpha-blended pixel (10,2), got {edge}")
 					else:
-						# Opaque outer ring must render red over the blue tile.
-						self.assertTrue(is_red(border), f"{fmt} alpha={has_alpha}: expected red opaque border, got {border}")
-					self.assertTrue(is_blue(outside), f"{fmt} alpha={has_alpha}: expected blue outside marker, got {outside}")
+						self.assertTrue(is_white(corner), f"{filename}: expected white opaque pixel (2,2), got {corner}")
+					self.assertTrue(is_red(outside), f"{filename}: expected red outside marker, got {outside}")
 
 					self.assertTrue(osm.image_remove(im))
 					removed = True
-					cleared = sample_pixels(lambda c, b, o: is_blue(c) and is_blue(b))
+					cleared = sample_pixels(lambda c, k, e, o: is_red(c) and is_red(k))
 					self.assertIsNotNone(cleared)
-					self.assertTrue(is_blue(cleared[0]), f"{fmt} alpha={has_alpha}: center did not clear after remove, got {cleared[0]}")
-					self.assertTrue(is_blue(cleared[1]), f"{fmt} alpha={has_alpha}: border did not clear after remove, got {cleared[1]}")
+					self.assertTrue(is_red(cleared[0]), f"{filename}: center did not clear after remove, got {cleared[0]}")
+					self.assertTrue(is_red(cleared[1]), f"{filename}: pixel (2,2) did not clear after remove, got {cleared[1]}")
 				finally:
 					if not removed:
 						osm.image_remove(im)
-
-		self.assertTrue({"png", "jpeg"}.issubset(tested))
 
 	def test_track(self):
 		track = OsmGpsMap.MapTrack()
