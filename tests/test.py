@@ -8,6 +8,7 @@ import cairo
 import io
 
 os.environ["GSETTINGS_BACKEND"] = "memory"
+os.environ["GIO_USE_PROXY_RESOLVER"] = "dummy"
 
 import gi
 gi.require_version('OsmGpsMap', '1.0')
@@ -1101,13 +1102,16 @@ class TestOsmGpsMap(unittest.TestCase):
 				    auto_download=True)
 		window = Gtk.OffscreenWindow()
 		self.addCleanup(window.destroy)
-		window.set_default_size(256, 256)
+		# Keep visible tiles within libsoup3's default max-conns-per-host (2)
+		# so paused requeued tiles cannot starve `path` from reaching the server.
+		window.set_default_size(128, 128)
 		window.add(osm)
 		window.show_all()
 
 		path = "/5/16/10.png"
-		osm.set_center_and_zoom(50.0, 13.0, 5)
+		osm.set_center_and_zoom(52.48278, 5.625, 5)
 		visible = self._visible_tile_count(osm)
+		self.assertEqual(visible, 1)
 		self.assertIn(path, self._visible_tile_paths(osm))
 		self.assertTrue(self._pump_until(
 			lambda: path in requested
@@ -2027,6 +2031,162 @@ class TestOsmGpsMap(unittest.TestCase):
 		self.osm.image_remove(pointer)
 		self.osm.image_remove_all()
 
+	def test_image_formats_render(self):
+		# Issue #14: verify images in supported GdkPixbuf formats (PNG with and
+		# without alpha, JPEG, and other writable formats such as BMP/ICO/TIFF)
+		# load from disk, render onto the map at the right location with proper
+		# alpha compositing, and clear cleanly on image_remove().
+		writable = {
+			fmt.get_name()
+			for fmt in GdkPixbuf.Pixbuf.get_formats()
+			if fmt.is_writable()
+		}
+		self.assertIn("png", writable)
+		self.assertIn("jpeg", writable)
+
+		tmp_dir = tempfile.TemporaryDirectory(prefix="osm-gps-map-img-")
+		self.addCleanup(tmp_dir.cleanup)
+
+		# Solid-blue zoom-1 tiles so transparent borders are distinguishable
+		# from the green marker center, red marker border, and black/white.
+		tile = cairo.ImageSurface(cairo.FORMAT_RGB24, 256, 256)
+		tcr = cairo.Context(tile)
+		tcr.set_source_rgb(0, 0, 1)
+		tcr.paint()
+		for tx in (0, 1):
+			for ty in (0, 1):
+				tpath = os.path.join(tmp_dir.name, "1", str(tx), "%d.png" % ty)
+				os.makedirs(os.path.dirname(tpath), exist_ok=True)
+				tile.write_to_png(tpath)
+
+		osm = OsmGpsMap.Map(user_agent="test/0.1",
+				    tile_cache=tmp_dir.name,
+				    auto_download=False)
+		window = Gtk.OffscreenWindow()
+		self.addCleanup(window.destroy)
+		window.set_default_size(320, 240)
+		window.add(osm)
+		self.addCleanup(window.remove, osm)
+		osm.set_center_and_zoom(0.0, 0.0, 1)
+		window.show_all()
+
+		def is_blue(rgb):
+			return rgb is not None and rgb[0] < 50 and rgb[1] < 50 and rgb[2] > 200
+
+		def is_green(rgb):
+			return rgb is not None and rgb[0] < 50 and rgb[1] > 200 and rgb[2] < 50
+
+		def is_red(rgb):
+			return rgb is not None and rgb[0] > 200 and rgb[1] < 50 and rgb[2] < 50
+
+		def sample_pixels(pred):
+			deadline = GLib.get_monotonic_time() + 1000000
+			samples = None
+			while GLib.get_monotonic_time() < deadline:
+				Gtk.main_iteration_do(False)
+				pixbuf = window.get_pixbuf()
+				if pixbuf is None or pixbuf.get_width() < 320 or pixbuf.get_height() < 240:
+					continue
+				pt = OsmGpsMap.MapPoint.new_degrees(0.0, 0.0)
+				sx, sy = osm.convert_geographic_to_screen(pt)
+				if not (24 <= sx < pixbuf.get_width() - 24 and 24 <= sy < pixbuf.get_height() - 24):
+					continue
+				pixels = pixbuf.get_pixels()
+				nch = pixbuf.get_n_channels()
+				row = pixbuf.get_rowstride()
+				def at(dx, dy):
+					i = int(sy + dy) * row + int(sx + dx) * nch
+					return (pixels[i], pixels[i + 1], pixels[i + 2])
+				# center (0,0) inside 16x16 inner square, border (+12,0) inside
+				# 32x32 outer ring, outside (+24,0) outside the marker.
+				samples = (at(0, 0), at(12, 0), at(24, 0))
+				if pred(*samples):
+					break
+			return samples
+
+		def make_source_pixbuf(has_alpha):
+			# 32x32 aligned to 8x8 blocks (avoiding JPEG ringing):
+			# inner 16x16 [8..23] is opaque green; outer ring is red with
+			# alpha=0 when has_alpha=True (catches ignored-alpha bugs).
+			size = 32
+			nch = 4 if has_alpha else 3
+			buf = bytearray(size * size * nch)
+			for y in range(size):
+				for x in range(size):
+					i = (y * size + x) * nch
+					if 8 <= x < 24 and 8 <= y < 24:
+						buf[i:i + 3] = b"\x00\xff\x00"
+						if has_alpha:
+							buf[i + 3] = 255
+					else:
+						buf[i:i + 3] = b"\xff\x00\x00"
+						if has_alpha:
+							buf[i + 3] = 0
+			return GdkPixbuf.Pixbuf.new_from_bytes(
+				GLib.Bytes.new(bytes(buf)),
+				GdkPixbuf.Colorspace.RGB,
+				has_alpha,
+				8,
+				size,
+				size,
+				size * nch,
+			)
+
+		# Baseline: before adding any image, all three sample points are blue tile.
+		baseline = sample_pixels(lambda c, b, o: is_blue(c) and is_blue(b) and is_blue(o))
+		self.assertIsNotNone(baseline)
+		self.assertTrue(is_blue(baseline[0]), f"expected blue baseline center, got {baseline}")
+		self.assertTrue(is_blue(baseline[1]), f"expected blue baseline border, got {baseline}")
+		self.assertTrue(is_blue(baseline[2]), f"expected blue baseline outside, got {baseline}")
+
+		cases = [
+			("png", True),
+			("png", False),
+			("jpeg", False),
+			("bmp", False),
+			("ico", True),
+			("tiff", True),
+		]
+		tested = set()
+		for fmt, has_alpha in cases:
+			if fmt not in writable:
+				continue
+			tested.add(fmt)
+			with self.subTest(fmt=fmt, has_alpha=has_alpha):
+				path = os.path.join(tmp_dir.name, f"marker_{has_alpha}.{fmt}")
+				make_source_pixbuf(has_alpha).savev(path, fmt, [], [])
+
+				marker = GdkPixbuf.Pixbuf.new_from_file(path)
+				self.assertEqual((marker.get_width(), marker.get_height()), (32, 32))
+				self.assertEqual(marker.get_has_alpha(), has_alpha)
+
+				im = osm.image_add(0.0, 0.0, marker)
+				removed = False
+				try:
+					drawn = sample_pixels(lambda c, b, o: is_green(c))
+					self.assertIsNotNone(drawn)
+					center, border, outside = drawn
+					self.assertTrue(is_green(center), f"{fmt} alpha={has_alpha}: expected green center, got {center}")
+					if has_alpha:
+						# Transparent outer ring (RGB=red, A=0) must reveal blue tile.
+						self.assertTrue(is_blue(border), f"{fmt} alpha={has_alpha}: expected blue transparent border, got {border}")
+					else:
+						# Opaque outer ring must render red over the blue tile.
+						self.assertTrue(is_red(border), f"{fmt} alpha={has_alpha}: expected red opaque border, got {border}")
+					self.assertTrue(is_blue(outside), f"{fmt} alpha={has_alpha}: expected blue outside marker, got {outside}")
+
+					self.assertTrue(osm.image_remove(im))
+					removed = True
+					cleared = sample_pixels(lambda c, b, o: is_blue(c) and is_blue(b))
+					self.assertIsNotNone(cleared)
+					self.assertTrue(is_blue(cleared[0]), f"{fmt} alpha={has_alpha}: center did not clear after remove, got {cleared[0]}")
+					self.assertTrue(is_blue(cleared[1]), f"{fmt} alpha={has_alpha}: border did not clear after remove, got {cleared[1]}")
+				finally:
+					if not removed:
+						osm.image_remove(im)
+
+		self.assertTrue({"png", "jpeg"}.issubset(tested))
+
 	def test_track(self):
 		track = OsmGpsMap.MapTrack()
 		self.osm.track_add(track)
@@ -2920,8 +3080,13 @@ class TestOsmGpsMap(unittest.TestCase):
 
 	def test_remove_last_ref_track_and_polygon(self):
 		import ctypes
-		lib = ctypes.CDLL("libosmgpsmap-1.0.so.1")
-		gobj = ctypes.CDLL("libgobject-2.0.so.0")
+		import shutil
+		if os.name == "nt":
+			lib = ctypes.CDLL(shutil.which("libosmgpsmap-1.0-1.dll") or "libosmgpsmap-1.0-1.dll")
+			gobj = ctypes.CDLL(shutil.which("libgobject-2.0-0.dll") or "libgobject-2.0-0.dll")
+		else:
+			lib = ctypes.CDLL("libosmgpsmap-1.0.so.1")
+			gobj = ctypes.CDLL("libgobject-2.0.so.0")
 		lib.osm_gps_map_new.restype = ctypes.c_void_p
 		lib.osm_gps_map_track_new.restype = ctypes.c_void_p
 		lib.osm_gps_map_polygon_new.restype = ctypes.c_void_p
