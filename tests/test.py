@@ -8,6 +8,8 @@ import cairo
 import io
 
 os.environ["GSETTINGS_BACKEND"] = "memory"
+if os.name == "nt":
+	os.environ["GIO_USE_PROXY_RESOLVER"] = "dummy"
 
 import gi
 gi.require_version('OsmGpsMap', '1.0')
@@ -1101,13 +1103,16 @@ class TestOsmGpsMap(unittest.TestCase):
 				    auto_download=True)
 		window = Gtk.OffscreenWindow()
 		self.addCleanup(window.destroy)
-		window.set_default_size(256, 256)
+		# Keep visible tiles within libsoup3's default max-conns-per-host (2)
+		# so paused requeued tiles cannot starve `path` from reaching the server.
+		window.set_default_size(128, 128)
 		window.add(osm)
 		window.show_all()
 
 		path = "/5/16/10.png"
-		osm.set_center_and_zoom(50.0, 13.0, 5)
+		osm.set_center_and_zoom(52.48278, 5.625, 5)
 		visible = self._visible_tile_count(osm)
+		self.assertEqual(visible, 1)
 		self.assertIn(path, self._visible_tile_paths(osm))
 		self.assertTrue(self._pump_until(
 			lambda: path in requested
@@ -2027,6 +2032,113 @@ class TestOsmGpsMap(unittest.TestCase):
 		self.osm.image_remove(pointer)
 		self.osm.image_remove_all()
 
+	def test_image_formats_render(self):
+		# Issue #14: verify real on-disk images (PNG, JPEG, ICO, BMP) load,
+		# render over map tiles with proper alpha compositing, and clear on remove.
+		readable = {fmt.get_name() for fmt in GdkPixbuf.Pixbuf.get_formats()}
+		for fmt in ("png", "jpeg", "ico", "bmp"):
+			self.assertIn(fmt, readable)
+
+		examples_dir = os.path.join(
+			os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+			"examples",
+		)
+		osm = OsmGpsMap.Map(user_agent="test/0.1",
+				    tile_cache=self._red_tile_cache(),
+				    auto_download=False)
+		window = Gtk.OffscreenWindow()
+		self.addCleanup(window.destroy)
+		window.set_default_size(320, 240)
+		window.add(osm)
+		self.addCleanup(window.remove, osm)
+		osm.set_center_and_zoom(0.0, 0.0, 1)
+		window.show_all()
+
+		def is_red(rgb):
+			return rgb is not None and rgb[0] > 200 and rgb[1] < 50 and rgb[2] < 50
+
+		def is_yellow(rgb):
+			return rgb is not None and rgb[0] > 200 and rgb[1] > 200 and rgb[2] < 150
+
+		def is_white(rgb):
+			return rgb is not None and rgb[0] > 200 and rgb[1] > 200 and rgb[2] > 200
+
+		def is_blended_edge(rgb):
+			# RGBA (199,198,36,131) over red (255,0,0) blends to ~(226,102,18).
+			return rgb is not None and rgb[0] > 190 and 60 <= rgb[1] <= 145 and rgb[2] < 50
+
+		def sample_pixels(pred):
+			deadline = GLib.get_monotonic_time() + 1000000
+			samples = None
+			while GLib.get_monotonic_time() < deadline:
+				Gtk.main_iteration_do(False)
+				pixbuf = window.get_pixbuf()
+				if pixbuf is None or pixbuf.get_width() < 320 or pixbuf.get_height() < 240:
+					continue
+				pt = OsmGpsMap.MapPoint.new_degrees(0.0, 0.0)
+				sx, sy = osm.convert_geographic_to_screen(pt)
+				if not (24 <= sx < pixbuf.get_width() - 24 and 24 <= sy < pixbuf.get_height() - 24):
+					continue
+				# 24x24 poi.* centered at (sx, sy):
+				# (0,0) -> image (12,12) yellow center,
+				# (-10,-10) -> image (2,2) transparent in png/ico, white in jpg/bmp,
+				# (-8,-4) -> image (4,8) partial alpha (131, ICO AND-bit 0) in png/ico,
+				# (+20,0) -> outside the marker.
+				samples = (
+					self._pixel(pixbuf, int(sx), int(sy)),
+					self._pixel(pixbuf, int(sx - 10), int(sy - 10)),
+					self._pixel(pixbuf, int(sx - 8), int(sy - 4)),
+					self._pixel(pixbuf, int(sx + 20), int(sy)),
+				)
+				if pred(*samples):
+					break
+			return samples
+
+		baseline = sample_pixels(lambda c, k, e, o: is_red(c) and is_red(k) and is_red(o))
+		self.assertIsNotNone(baseline)
+		self.assertTrue(is_red(baseline[0]), f"expected red baseline center, got {baseline}")
+		self.assertTrue(is_red(baseline[1]), f"expected red baseline corner, got {baseline}")
+		self.assertTrue(is_red(baseline[3]), f"expected red baseline outside, got {baseline}")
+
+		cases = (
+			("poi.png", "png", True),
+			("poi.jpg", "jpeg", False),
+			("poi.ico", "ico", True),
+			("poi.bmp", "bmp", False),
+		)
+		for filename, fmt, has_alpha in cases:
+			with self.subTest(file=filename, fmt=fmt, has_alpha=has_alpha):
+				path = os.path.join(examples_dir, filename)
+				self.assertTrue(os.path.isfile(path), f"missing example asset: {path}")
+				marker = GdkPixbuf.Pixbuf.new_from_file(path)
+				self.assertEqual((marker.get_width(), marker.get_height()), (24, 24))
+				self.assertEqual(marker.get_has_alpha(), has_alpha)
+
+				im = osm.image_add(0.0, 0.0, marker)
+				removed = False
+				try:
+					drawn = sample_pixels(lambda c, k, e, o: is_yellow(c))
+					self.assertIsNotNone(drawn)
+					center, corner, edge, outside = drawn
+					self.assertTrue(is_yellow(center), f"{filename}: expected yellow center, got {center}")
+					if has_alpha:
+						self.assertTrue(is_red(corner), f"{filename}: expected red transparent pixel (2,2), got {corner}")
+						self.assertTrue(is_blended_edge(edge), f"{filename}: expected alpha-blended pixel (4,8), got {edge}")
+					else:
+						self.assertTrue(is_white(corner), f"{filename}: expected white opaque pixel (2,2), got {corner}")
+					self.assertTrue(is_red(outside), f"{filename}: expected red outside marker, got {outside}")
+
+					self.assertTrue(osm.image_remove(im))
+					removed = True
+					cleared = sample_pixels(lambda c, k, e, o: is_red(c) and is_red(k))
+					self.assertIsNotNone(cleared)
+					self.assertTrue(is_red(cleared[0]), f"{filename}: center did not clear after remove, got {cleared[0]}")
+					self.assertTrue(is_red(cleared[1]), f"{filename}: pixel (2,2) did not clear after remove, got {cleared[1]}")
+				finally:
+					if not removed:
+						osm.image_remove(im)
+						sample_pixels(lambda c, k, e, o: is_red(c) and is_red(k))
+
 	def test_track(self):
 		track = OsmGpsMap.MapTrack()
 		self.osm.track_add(track)
@@ -2920,8 +3032,13 @@ class TestOsmGpsMap(unittest.TestCase):
 
 	def test_remove_last_ref_track_and_polygon(self):
 		import ctypes
-		lib = ctypes.CDLL("libosmgpsmap-1.0.so.1")
-		gobj = ctypes.CDLL("libgobject-2.0.so.0")
+		import shutil
+		if os.name == "nt":
+			lib = ctypes.CDLL(shutil.which("libosmgpsmap-1.0-1.dll") or "libosmgpsmap-1.0-1.dll")
+			gobj = ctypes.CDLL(shutil.which("libgobject-2.0-0.dll") or "libgobject-2.0-0.dll")
+		else:
+			lib = ctypes.CDLL("libosmgpsmap-1.0.so.1")
+			gobj = ctypes.CDLL("libgobject-2.0.so.0")
 		lib.osm_gps_map_new.restype = ctypes.c_void_p
 		lib.osm_gps_map_track_new.restype = ctypes.c_void_p
 		lib.osm_gps_map_polygon_new.restype = ctypes.c_void_p
