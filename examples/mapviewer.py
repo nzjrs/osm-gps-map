@@ -106,7 +106,7 @@ class UI(Gtk.Window):
         else:
             self.osm = osmgpsmap.Map(user_agent="mapviewer.py")
         self.osm.set_property("map-source", osmgpsmap.MapSource_t.OPENSTREETMAP)
-        self.use_poi_png = True
+        self.marker_source = "poi.png"
         self._wire_map(self.osm)
 
         self.latlon_entry = Gtk.Entry()
@@ -180,10 +180,15 @@ from in the box below. Special metacharacters may be included in this url
         cb.connect("toggled", self.on_show_tooltips_toggled)
         self.vbox.pack_end(cb, False, True, 0)
 
-        cb = Gtk.CheckButton(label="Use poi.png for markers")
-        cb.props.active = self.use_poi_png
-        cb.connect("toggled", self.on_use_poi_png_toggled)
-        self.vbox.pack_end(cb, False, True, 0)
+        marker_box = Gtk.HBox(homogeneous=False, spacing=4)
+        marker_box.pack_start(Gtk.Label(label="Marker image:"), False, True, 0)
+        combo = Gtk.ComboBoxText()
+        for choice in ("poi.png", "poi.jpg", "poi.ico", "poi.bmp", "Cairo star"):
+            combo.append_text(choice)
+        combo.set_active(0)
+        combo.connect("changed", self.on_marker_source_changed)
+        marker_box.pack_start(combo, False, True, 0)
+        self.vbox.pack_end(marker_box, False, True, 0)
 
         cb = Gtk.CheckButton(label="Disable Cache")
         cb.props.active = False
@@ -243,8 +248,8 @@ from in the box below. Special metacharacters may be included in this url
     def on_show_tooltips_toggled(self, btn):
         self.show_tooltips = btn.props.active
 
-    def on_use_poi_png_toggled(self, btn):
-        self.use_poi_png = btn.props.active
+    def on_marker_source_changed(self, combo):
+        self.marker_source = combo.get_active_text() or "Cairo star"
 
     def load_map_clicked(self, button):
         uri = self.repouri_entry.get_text()
@@ -350,11 +355,13 @@ from in the box below. Special metacharacters may be included in this url
                 self.click_track.add_point(pt)
 
     def _marker_pixbuf(self):
-        if self.use_poi_png:
+        if self.marker_source != "Cairo star":
             try:
-                return GdkPixbuf.Pixbuf.new_from_file_at_size("poi.png", 24, 24)
+                return GdkPixbuf.Pixbuf.new_from_file_at_size(
+                    self.marker_source, 24, 24
+                )
             except GLib.Error as err:
-                print("poi.png:", err)
+                print(f"{self.marker_source}:", err)
         return self._star_pixbuf()
 
     def _star_pixbuf(self, size=24):
