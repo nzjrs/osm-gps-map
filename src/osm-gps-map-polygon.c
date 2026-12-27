@@ -22,8 +22,6 @@
 #include "private.h"
 #include "osm-gps-map-polygon.h"
 
-G_GNUC_INTERNAL volatile gint _osm_gps_map_polygon_track_gen = 0;
-
 enum
 {
     PROP_0,
@@ -39,7 +37,7 @@ enum
 struct _OsmGpsMapPolygonPrivate
 {
     OsmGpsMapTrack* track;
-    volatile gint attached_maps;
+    GSList *maps;
 	gboolean visible;
     gboolean editable;
 	gboolean shaded;
@@ -105,12 +103,17 @@ osm_gps_map_polygon_set_property (GObject      *object,
             priv->visible = g_value_get_boolean (value);
             break;
         case PROP_TRACK: {
+            OsmGpsMapTrack *old_track = priv->track;
             OsmGpsMapTrack *track = g_value_get_pointer (value);
-            if (track != priv->track) {
-                g_clear_object (&priv->track);
+            if (track != old_track) {
                 priv->track = track;
-                if (g_atomic_int_get (&priv->attached_maps) > 0)
-                    g_atomic_int_inc (&_osm_gps_map_polygon_track_gen);
+                for (GSList *l = priv->maps; l != NULL; ) {
+                    GSList *next = l->next;
+                    _osm_gps_map_polygon_track_changed (l->data, OSM_GPS_MAP_POLYGON (object), old_track, track);
+                    l = next;
+                }
+                if (old_track)
+                    g_object_unref (old_track);
             }
         } break;
         case PROP_SHADED:
@@ -139,23 +142,35 @@ osm_gps_map_polygon_dispose (GObject *object)
     g_return_if_fail (OSM_GPS_MAP_IS_POLYGON (object));
     OsmGpsMapPolygon* poly = OSM_GPS_MAP_POLYGON(object);
     if (poly->priv->track) {
-        g_clear_object(&poly->priv->track);
-        if (g_atomic_int_get (&poly->priv->attached_maps) > 0)
-            g_atomic_int_inc (&_osm_gps_map_polygon_track_gen);
+        OsmGpsMapTrack *old_track = poly->priv->track;
+        poly->priv->track = NULL;
+        for (GSList *l = poly->priv->maps; l != NULL; ) {
+            GSList *next = l->next;
+            _osm_gps_map_polygon_track_changed (l->data, poly, old_track, NULL);
+            l = next;
+        }
+        g_object_unref (old_track);
     }
 
     G_OBJECT_CLASS (osm_gps_map_polygon_parent_class)->dispose (object);
 }
 
 G_GNUC_INTERNAL void
-_osm_gps_map_polygon_attach (OsmGpsMapPolygon *poly, int delta)
+_osm_gps_map_polygon_add_map (OsmGpsMapPolygon *poly, OsmGpsMap *map)
 {
-    g_atomic_int_add (&poly->priv->attached_maps, delta);
+    poly->priv->maps = g_slist_prepend (poly->priv->maps, map);
+}
+
+G_GNUC_INTERNAL void
+_osm_gps_map_polygon_remove_map (OsmGpsMapPolygon *poly, OsmGpsMap *map)
+{
+    poly->priv->maps = g_slist_remove (poly->priv->maps, map);
 }
 
 static void
 osm_gps_map_polygon_finalize (GObject *object)
 {
+    g_clear_pointer (&OSM_GPS_MAP_POLYGON (object)->priv->maps, g_slist_free);
     G_OBJECT_CLASS (osm_gps_map_polygon_parent_class)->finalize (object);
 }
 

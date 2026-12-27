@@ -327,11 +327,45 @@ class TestContainersAndCulling(unittest.TestCase):
 				im = osm_big.image_add_with_alignment_z(25.0 + i * 0.2, 25.0 + i * 0.2, red, 0.5, 0.5, i % 3)
 				if i % 5 == 0:
 					im.set_rotation(45.0)
-			self.assertEqual(_pixbuf_digest(_capture_pixbuf(osm_big, win_big)), _pixbuf_digest(_capture_pixbuf(osm_ref, win_ref)))
+			ref_img_pb = _capture_pixbuf(osm_ref, win_ref)
+			big_img_pb = _capture_pixbuf(osm_big, win_big)
+			# Verify onscreen z-ordered markers painted (z=2 green over z=0 red at center)
+			self.assertEqual(_pixel_rgb(big_img_pb, 100, 100), (0, 255, 0))
+			self.assertEqual(_pixbuf_digest(big_img_pb), _pixbuf_digest(ref_img_pb))
 		finally:
 			win_bg.destroy()
 			win_ref.destroy()
 			win_big.destroy()
+			_flush()
+
+		# Custom draw_gps_point subclass must still observe the trailing culled image source
+		seen_sources = []
+
+		class _SourceCheckingMap(OsmGpsMap.Map):
+			def do_draw_gps_point(self, cr):
+				seen_sources.append(type(cr.get_source()).__name__)
+
+		GObject.type_register(_SourceCheckingMap)
+		sub = _SourceCheckingMap(
+			map_source=OsmGpsMap.MapSource_t.NULL,
+			repo_uri="none://",
+			tile_cache="none://",
+			auto_download=False,
+		)
+		sub.set_center_and_zoom(0.0, 0.0, 10)
+		win_sub = Gtk.OffscreenWindow()
+		win_sub.set_default_size(200, 200)
+		win_sub.add(sub)
+		win_sub.show_all()
+		_flush()
+		try:
+			sub.image_add(45.0, 45.0, _solid_pixbuf(0xFF0000FF, size=16))
+			sub.gps_add(0.0, 0.0, 0.0)
+			sub.map_redraw()
+			self.assertTrue(seen_sources)
+			self.assertEqual(seen_sources[-1], "SurfacePattern")
+		finally:
+			win_sub.destroy()
 			_flush()
 
 	def test_high_zoom_and_dateline_edge_culling(self):
@@ -510,6 +544,35 @@ class TestContainersAndCulling(unittest.TestCase):
 			pb_frozen = _capture_pixbuf(osm, win)
 			self.assertEqual(_pixel_rgb(pb_frozen, 100, 10), (255, 0, 0))
 			im.thaw_notify()
+
+			# Independent maps: mutating polygon Q on map_b must not disturb polygon P on map_a
+			osm_b, win_b = _make_offscreen_map(zoom=6)
+			try:
+				counter_b = _CountingLayer(1)
+				osm_b.layer_add(counter_b)
+				poly_p = OsmGpsMap.MapPolygon()
+				track_p = poly_p.get_track()
+				osm.polygon_add(poly_p)
+				osm.polygon_add(poly_p)
+				poly_q = OsmGpsMap.MapPolygon()
+				osm_b.polygon_add(poly_q)
+				_capture_pixbuf(osm_b, win_b)
+
+				new_q_track = OsmGpsMap.MapTrack()
+				_g_object_set_pointer(poly_q, "track", new_q_track)
+				self.assertTrue(osm.polygon_remove(poly_p))
+				_flush()
+				before_a = counter.render_calls
+				before_b = counter_b.render_calls
+				track_p.set_property("line-width", 3.5)
+				new_q_track.set_property("line-width", 4.5)
+				_flush()
+				self.assertGreater(counter.render_calls, before_a)
+				self.assertGreater(counter_b.render_calls, before_b)
+				self.assertTrue(osm.polygon_remove(poly_p))
+			finally:
+				win_b.destroy()
+				_flush()
 		finally:
 			win.destroy()
 			_flush()

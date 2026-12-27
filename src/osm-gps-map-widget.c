@@ -219,7 +219,6 @@ struct _OsmGpsMapPrivate
     OsmQueueIndex image_links;
     OsmQueueIndex track_links;
     OsmQueueIndex poly_links;
-    GHashTable *poly_tracks;
     GHashTable *poly_track_counts;
     GHashTable *connected_tracks;
     OsmQueueIndex layer_links;
@@ -233,7 +232,6 @@ struct _OsmGpsMapPrivate
     //A list of OsmGpsMapLayer* layers, such as the OSD
     GQueue layers;
     guint layers_add_gen;
-    gint poly_track_gen;
 
     //For tracking click and drag
     int drag_counter;
@@ -2626,39 +2624,14 @@ poly_track_count_add (OsmGpsMapPrivate *priv, OsmGpsMapTrack *track, int delta)
         g_hash_table_insert (priv->poly_track_counts, track, GUINT_TO_POINTER ((guint)c));
 }
 
-static void
-poly_ensure_tracks_synced (OsmGpsMapPrivate *priv)
-{
-    gint gen = g_atomic_int_get (&_osm_gps_map_polygon_track_gen);
-    if (priv->poly_track_gen == gen)
-        return;
-    priv->poly_track_gen = gen;
-    if (!priv->poly_track_counts || !priv->poly_tracks)
-        return;
-    g_hash_table_remove_all (priv->poly_track_counts);
-    g_hash_table_remove_all (priv->poly_tracks);
-    if (!priv->polygons.head)
-        return;
-    for (GList *l = priv->polygons.head; l != NULL; l = l->next) {
-        OsmGpsMapTrack *track = osm_gps_map_polygon_get_track (l->data);
-        if (track) {
-            g_hash_table_insert (priv->poly_tracks, l->data, track);
-            poly_track_count_add (priv, track, 1);
-        }
-    }
-}
-
 static gboolean
 map_references_track (OsmGpsMapPrivate *priv, OsmGpsMapTrack *track)
 {
     if (!track)
         return FALSE;
-    if (priv->gps_track == track || queue_index_contains (&priv->track_links, track))
-        return TRUE;
-    if (!priv->polygons.head)
-        return FALSE;
-    poly_ensure_tracks_synced (priv);
-    return priv->poly_track_counts && g_hash_table_contains (priv->poly_track_counts, track);
+    return priv->gps_track == track ||
+           queue_index_contains (&priv->track_links, track) ||
+           (priv->poly_track_counts && g_hash_table_contains (priv->poly_track_counts, track));
 }
 
 static void
@@ -2752,23 +2725,19 @@ connect_track_signals (OsmGpsMapTrack *track, OsmGpsMap *map)
     g_signal_connect (track, "point-removed", G_CALLBACK (on_track_point_removed), map);
 }
 
-static void
-poly_sync_track (OsmGpsMap *map, OsmGpsMapPolygon *poly)
+G_GNUC_INTERNAL void
+_osm_gps_map_polygon_track_changed (OsmGpsMap *map, OsmGpsMapPolygon *poly,
+                                    OsmGpsMapTrack *old_track, OsmGpsMapTrack *new_track)
 {
     OsmGpsMapPrivate *priv = map->priv;
-    OsmGpsMapTrack *old_track = priv->poly_tracks ? g_hash_table_lookup (priv->poly_tracks, poly) : NULL;
-    OsmGpsMapTrack *new_track = osm_gps_map_polygon_get_track (poly);
-    connect_track_signals (new_track, map);
-    if (old_track == new_track)
-        return;
     int copies = queue_index_count (&priv->poly_links, poly);
+    if (copies <= 0)
+        return;
     poly_track_count_add (priv, old_track, -copies);
     poly_track_count_add (priv, new_track, copies);
-    if (priv->poly_tracks) {
-        if (new_track)
-            g_hash_table_insert (priv->poly_tracks, poly, new_track);
-        else
-            g_hash_table_remove (priv->poly_tracks, poly);
+    if (old_track && !map_references_track (priv, old_track)) {
+        cancel_point_drag (priv, old_track);
+        disconnect_track_signals (old_track, map);
     }
 }
 
@@ -2777,7 +2746,7 @@ on_polygon_changed (OsmGpsMapPolygon *poly, GParamSpec *pspec, OsmGpsMap *map)
 {
     if (pspec && g_strcmp0 (pspec->name, "track") == 0) {
         cancel_point_drag (map->priv, NULL);
-        poly_sync_track (map, poly);
+        connect_track_signals (osm_gps_map_polygon_get_track (poly), map);
     }
     osm_gps_map_map_redraw_idle (map);
 }
@@ -2804,11 +2773,9 @@ osm_gps_map_init (OsmGpsMap *object)
     queue_index_init (&priv->image_links);
     queue_index_init (&priv->track_links);
     queue_index_init (&priv->poly_links);
-    priv->poly_tracks = g_hash_table_new (NULL, NULL);
     priv->poly_track_counts = g_hash_table_new (NULL, NULL);
     priv->connected_tracks = g_hash_table_new (NULL, NULL);
     queue_index_init (&priv->layer_links);
-    priv->poly_track_gen = g_atomic_int_get (&_osm_gps_map_polygon_track_gen);
     priv->images_dirty = FALSE;
 
     priv->gps_track = osm_gps_map_track_new();
@@ -3048,7 +3015,6 @@ osm_gps_map_dispose (GObject *object)
     queue_index_destroy (&priv->image_links);
     queue_index_destroy (&priv->track_links);
     queue_index_destroy (&priv->poly_links);
-    g_clear_pointer(&priv->poly_tracks, g_hash_table_destroy);
     g_clear_pointer(&priv->poly_track_counts, g_hash_table_destroy);
     queue_index_destroy (&priv->layer_links);
     queue_clear_gobjects (&priv->layers);
@@ -3057,7 +3023,7 @@ osm_gps_map_dispose (GObject *object)
         GList *polys = priv->polygons.head;
         g_queue_init (&priv->polygons);
         for (GList *l = polys; l != NULL; l = l->next) {
-            _osm_gps_map_polygon_attach (l->data, -1);
+            _osm_gps_map_polygon_remove_map (l->data, map);
             g_signal_handlers_disconnect_by_func (l->data, G_CALLBACK (on_polygon_changed), map);
         }
         g_list_free_full (polys, g_object_unref);
@@ -5077,20 +5043,15 @@ osm_gps_map_polygon_add (OsmGpsMap *map, OsmGpsMapPolygon *poly)
     if (priv->is_disposed)
         return;
 
-    poly_ensure_tracks_synced (priv);
     g_object_ref(poly);
     track = osm_gps_map_polygon_get_track (poly);
     if (!queue_index_contains (&priv->poly_links, poly)) {
         g_signal_connect (poly, "notify", G_CALLBACK (on_polygon_changed), map);
-        if (track && priv->poly_tracks)
-            g_hash_table_insert (priv->poly_tracks, poly, track);
-    } else {
-        poly_sync_track (map, poly);
+        _osm_gps_map_polygon_add_map (poly, map);
     }
     connect_track_signals (track, map);
     poly_track_count_add (priv, track, 1);
     queue_index_add (&priv->polygons, &priv->poly_links, poly);
-    _osm_gps_map_polygon_attach (poly, 1);
     osm_gps_map_map_redraw_idle(map);
 }
 
@@ -5109,23 +5070,15 @@ osm_gps_map_polygon_remove_all(OsmGpsMap *map)
     queue_index_clear (&priv->poly_links);
     if (priv->poly_track_counts)
         g_hash_table_remove_all (priv->poly_track_counts);
-    priv->poly_track_gen = g_atomic_int_get (&_osm_gps_map_polygon_track_gen);
     for (GList *l = removed; l != NULL; l = l->next) {
-        OsmGpsMapTrack *tracked = priv->poly_tracks ? g_hash_table_lookup (priv->poly_tracks, l->data) : NULL;
-        OsmGpsMapTrack *live = osm_gps_map_polygon_get_track (l->data);
-        _osm_gps_map_polygon_attach (l->data, -1);
+        OsmGpsMapTrack *track = osm_gps_map_polygon_get_track (l->data);
+        _osm_gps_map_polygon_remove_map (l->data, map);
         g_signal_handlers_disconnect_by_func (l->data, G_CALLBACK (on_polygon_changed), map);
-        if (tracked && !map_references_track (priv, tracked)) {
-            cancel_point_drag (priv, tracked);
-            disconnect_track_signals (tracked, map);
-        }
-        if (live && live != tracked && !map_references_track (priv, live)) {
-            cancel_point_drag (priv, live);
-            disconnect_track_signals (live, map);
+        if (track && !map_references_track (priv, track)) {
+            cancel_point_drag (priv, track);
+            disconnect_track_signals (track, map);
         }
     }
-    if (priv->poly_tracks)
-        g_hash_table_remove_all (priv->poly_tracks);
     g_list_free_full (removed, g_object_unref);
     if (!priv->is_disposed)
         osm_gps_map_map_redraw_idle(map);
@@ -5143,19 +5096,16 @@ osm_gps_map_polygon_remove(OsmGpsMap *map, OsmGpsMapPolygon *poly)
     priv = map->priv;
 
     g_object_ref (map);
-    poly_ensure_tracks_synced (priv);
     found = queue_index_remove (&priv->polygons, &priv->poly_links, poly, &still_present);
     if (found) {
-        OsmGpsMapTrack *tracked = priv->poly_tracks ? g_hash_table_lookup (priv->poly_tracks, poly) : NULL;
-        _osm_gps_map_polygon_attach (poly, -1);
-        poly_track_count_add (priv, tracked, -1);
+        OsmGpsMapTrack *track = osm_gps_map_polygon_get_track (poly);
+        poly_track_count_add (priv, track, -1);
         if (!still_present) {
-            if (priv->poly_tracks)
-                g_hash_table_remove (priv->poly_tracks, poly);
+            _osm_gps_map_polygon_remove_map (poly, map);
             g_signal_handlers_disconnect_by_func (poly, G_CALLBACK (on_polygon_changed), map);
-            if (!map_references_track (priv, tracked)) {
-                cancel_point_drag (priv, tracked);
-                disconnect_track_signals (tracked, map);
+            if (!map_references_track (priv, track)) {
+                cancel_point_drag (priv, track);
+                disconnect_track_signals (track, map);
             }
         }
         g_object_unref (poly);
