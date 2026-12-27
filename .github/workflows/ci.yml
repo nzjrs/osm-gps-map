@@ -48,3 +48,41 @@ jobs:
         run: |
           sudo make install
           xvfb-run --auto-servernum python3 -m unittest discover -v tests/
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Preserve LF line endings on checkout
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            autoconf-archive
+            mingw-w64-ucrt-x86_64-autotools
+            mingw-w64-ucrt-x86_64-cc
+            mingw-w64-ucrt-x86_64-gobject-introspection
+            mingw-w64-ucrt-x86_64-gtk-doc
+            mingw-w64-ucrt-x86_64-gtk3
+            mingw-w64-ucrt-x86_64-libsoup3
+            mingw-w64-ucrt-x86_64-python-cairo
+            mingw-w64-ucrt-x86_64-python-gobject
+
+      - name: Build and install
+        run: |
+          export lt_cv_deplibs_check_method='pass_all'
+          ./autogen.sh --prefix="${MINGW_PREFIX}" --enable-gtk-doc=no
+          make -j"$(nproc)"
+          make check
+          make install
+
+      - name: Run Python tests
+        run: python3 -W ignore::DeprecationWarning:gi.events -m unittest discover -v tests/
