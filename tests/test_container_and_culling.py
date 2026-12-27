@@ -10,6 +10,7 @@ if os.name == "nt":
 	os.environ.setdefault("GIO_USE_PROXY_RESOLVER", "dummy")
 
 import gi
+gi.require_version('Gdk', '3.0')
 gi.require_version('Gtk', '3.0')
 gi.require_version('GdkPixbuf', '2.0')
 gi.require_version('Soup', '3.0')
@@ -386,6 +387,20 @@ class TestContainersAndCulling(unittest.TestCase):
 			_flush()
 			self.assertGreater(counter.render_calls, before)
 			poly_c.thaw_notify()
+
+			# Frozen swap to fresh unconnected track + intervening polygon_add sync + thaw must connect track
+			poly_e = OsmGpsMap.MapPolygon()
+			osm.polygon_add(poly_e)
+			poly_e.freeze_notify()
+			fresh_track = OsmGpsMap.MapTrack()
+			_g_object_set_pointer(poly_e, "track", fresh_track)
+			osm.polygon_add(OsmGpsMap.MapPolygon())
+			poly_e.thaw_notify()
+			_flush()
+			before = counter.render_calls
+			fresh_track.set_property("line-width", 4.5)
+			_flush()
+			self.assertGreater(counter.render_calls, before)
 
 			# gps_clear must not disconnect a track also added via track_add
 			gps_tr = osm.gps_get_track()

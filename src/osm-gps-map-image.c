@@ -238,7 +238,7 @@ void
 osm_gps_map_image_draw (OsmGpsMapImage *object, cairo_t *cr, GdkRectangle *rect)
 {
     OsmGpsMapImagePrivate *priv;
-    gdouble x, y, cx1, cy1, cx2, cy2, pad;
+    gdouble x, y;
 
     g_return_if_fail (OSM_GPS_MAP_IS_IMAGE (object));
     priv = OSM_GPS_MAP_IMAGE(object)->priv;
@@ -253,12 +253,6 @@ osm_gps_map_image_draw (OsmGpsMapImage *object, cairo_t *cr, GdkRectangle *rect)
     y = rect->y - (int)(priv->yalign * priv->h);
     rect->width = priv->w;
     rect->height = priv->h;
-
-    pad = (priv->rotation != 0.0f) ? (priv->w + priv->h) * 0.5 : 0.0;
-    cairo_clip_extents (cr, &cx1, &cy1, &cx2, &cy2);
-    if (x + priv->w + pad <= cx1 || x - pad >= cx2 ||
-        y + priv->h + pad <= cy1 || y - pad >= cy2)
-        return;
 
     if (priv->rotation != 0.0f) {
         cairo_save (cr);

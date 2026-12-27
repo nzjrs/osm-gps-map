@@ -765,10 +765,16 @@ viewport_rlat_bounds (int zoom, gint64 world_px, gint64 y_top, gint64 y_bot,
         : pixel2lat (zoom, (int)y_bot);
 }
 
+static gpointer
+copy_ref_gobject (gconstpointer src, gpointer data)
+{
+    return g_object_ref ((gpointer)src);
+}
+
 static GList *
 layers_snapshot (OsmGpsMapPrivate *priv)
 {
-    return g_list_copy_deep (priv->layers.head, (GCopyFunc)g_object_ref, NULL);
+    return g_list_copy_deep (priv->layers.head, copy_ref_gobject, NULL);
 }
 
 static gboolean
@@ -2527,6 +2533,8 @@ poly_ensure_tracks_synced (OsmGpsMapPrivate *priv)
         return;
     g_hash_table_remove_all (priv->poly_track_counts);
     g_hash_table_remove_all (priv->poly_tracks);
+    if (!priv->polygons.head)
+        return;
     for (GList *l = priv->polygons.head; l != NULL; l = l->next) {
         OsmGpsMapTrack *track = osm_gps_map_polygon_get_track (l->data);
         if (track) {
@@ -2541,10 +2549,13 @@ map_references_track (OsmGpsMapPrivate *priv, OsmGpsMapTrack *track)
 {
     if (!track)
         return FALSE;
+    if (priv->gps_track == track ||
+        (priv->track_links && g_hash_table_contains (priv->track_links, track)))
+        return TRUE;
+    if (!priv->polygons.head)
+        return FALSE;
     poly_ensure_tracks_synced (priv);
-    return priv->gps_track == track ||
-        (priv->track_links && g_hash_table_contains (priv->track_links, track)) ||
-        (priv->poly_track_counts && g_hash_table_contains (priv->poly_track_counts, track));
+    return priv->poly_track_counts && g_hash_table_contains (priv->poly_track_counts, track);
 }
 
 static int
@@ -2659,6 +2670,7 @@ poly_sync_track (OsmGpsMap *map, OsmGpsMapPolygon *poly)
     OsmGpsMapPrivate *priv = map->priv;
     OsmGpsMapTrack *old_track = priv->poly_tracks ? g_hash_table_lookup (priv->poly_tracks, poly) : NULL;
     OsmGpsMapTrack *new_track = osm_gps_map_polygon_get_track (poly);
+    connect_track_signals (new_track, map);
     if (old_track == new_track)
         return;
     int copies = poly_count_in_queue (priv, poly);
@@ -2670,7 +2682,6 @@ poly_sync_track (OsmGpsMap *map, OsmGpsMapPolygon *poly)
         else
             g_hash_table_remove (priv->poly_tracks, poly);
     }
-    connect_track_signals (new_track, map);
 }
 
 static void
