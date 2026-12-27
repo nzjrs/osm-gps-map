@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+import hashlib
+import os
+import tempfile
+import unittest
+
+if os.name == "nt":
+	os.environ.setdefault("GIO_USE_PROXY_RESOLVER", "dummy")
+
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('GdkPixbuf', '2.0')
+gi.require_version('Soup', '3.0')
+gi.require_version('OsmGpsMap', '1.0')
+gi.require_foreign('cairo')
+
+from gi.repository import GdkPixbuf, GLib, GObject, Gtk, Soup, OsmGpsMap
+
+
+def _solid_pixbuf(rgba, size=16):
+	pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, size, size)
+	pixbuf.fill(rgba)
+	return pixbuf
+
+
+def _png_bytes(rgba, size=256):
+	ok, data = _solid_pixbuf(rgba, size=size).save_to_bufferv("png", [], [])
+	assert ok
+	return data
+
+
+def _flush(limit=200):
+	ctx = GLib.MainContext.default()
+	for _ in range(limit):
+		if not ctx.pending():
+			break
+		ctx.iteration(False)
+
+
+def _pixbuf_digest(pixbuf):
+	w, h, ch = pixbuf.get_width(), pixbuf.get_height(), pixbuf.get_n_channels()
+	stride, raw = pixbuf.get_rowstride(), pixbuf.get_pixels()
+	row_bytes = w * ch
+	hasher = hashlib.sha256()
+	for y in range(h):
+		start = y * stride
+		hasher.update(raw[start:start + row_bytes])
+	return hasher.hexdigest()
+
+
+def _pixel_rgb(pixbuf, x, y):
+	ch, stride, raw = pixbuf.get_n_channels(), pixbuf.get_rowstride(), pixbuf.get_pixels()
+	off = y * stride + x * ch
+	return (raw[off], raw[off + 1], raw[off + 2])
+
+
+def _make_offscreen_map(zoom=10, lat=0.0, lon=0.0, size=200):
+	osm = OsmGpsMap.Map(
+		map_source=OsmGpsMap.MapSource_t.NULL,
+		repo_uri="none://",
+		tile_cache="none://",
+		auto_download=False,
+	)
+	osm.set_center_and_zoom(lat, lon, zoom)
+	win = Gtk.OffscreenWindow()
+	win.set_default_size(size, size)
+	win.add(osm)
+	win.show_all()
+	_flush()
+	return osm, win
+
+
+def _capture_pixbuf(osm, win):
+	drawn = [False]
+	hid = osm.connect_after("draw", lambda *_a: drawn.__setitem__(0, True))
+	try:
+		osm.map_redraw()
+		osm.queue_draw()
+		ctx = GLib.MainContext.default()
+		deadline = GLib.get_monotonic_time() + 500000
+		while not drawn[0] and GLib.get_monotonic_time() < deadline:
+			ctx.iteration(True)
+		_flush()
+		return win.get_pixbuf()
+	finally:
+		osm.disconnect(hid)
+
+
+class _CountingLayer(GObject.GObject, OsmGpsMap.MapLayer):
+	def __init__(self, idx, order_log=None):
+		GObject.GObject.__init__(self)
+		self.idx = idx
+		self.order_log = order_log
+		self.render_calls = 0
+
+	def do_render(self, osm):
+		self.render_calls += 1
+		if self.order_log is not None:
+			self.order_log.append(self.idx)
+
+	def do_draw(self, osm, cr):
+		pass
+
+	def do_busy(self):
+		return False
+
+	def do_button_press(self, osm, event):
+		return False
+
+
+GObject.type_register(_CountingLayer)
+
+
+class TestContainersAndCulling(unittest.TestCase):
+	def test_track_indexed_point_ops(self):
+		track = OsmGpsMap.MapTrack()
+		added, inserted, removed = [0], [], []
+		track.connect("point-added", lambda _t, _p: added.__setitem__(0, added[0] + 1))
+		track.connect("point-inserted", lambda _t, pos: inserted.append(pos))
+		track.connect("point-removed", lambda _t, pos: removed.append(pos))
+
+		pts = [OsmGpsMap.MapPoint.new_degrees(i * 0.1, i * 0.2) for i in range(20)]
+		for p in pts:
+			track.add_point(p)
+
+		self.assertEqual(added[0], 20)
+		self.assertEqual(track.n_points(), 20)
+		self.assertIsNone(track.get_point(-1))
+		self.assertIsNone(track.get_point(20))
+		self.assertEqual(len(track.get_points()), 20)
+		self.assertAlmostEqual(track.get_point(19).rlat, pts[19].rlat, places=6)
+
+		track.set_highlight_point(track.get_point(19))
+		p_head = OsmGpsMap.MapPoint.new_degrees(-1.0, -2.0)
+		p_mid = OsmGpsMap.MapPoint.new_degrees(3.0, 4.0)
+		p_tail = OsmGpsMap.MapPoint.new_degrees(5.0, 6.0)
+		track.insert_point(p_head, 0)
+		track.insert_point(p_mid, 10)
+		track.insert_point(p_tail, -1)
+		self.assertEqual(inserted, [0, 10, -1])
+		self.assertEqual(track.n_points(), 23)
+		self.assertAlmostEqual(track.get_point(0).rlat, p_head.rlat, places=6)
+		self.assertAlmostEqual(track.get_point(10).rlat, p_mid.rlat, places=6)
+		self.assertAlmostEqual(track.get_point(22).rlat, p_tail.rlat, places=6)
+
+		# Pop tail including highlighted point (now at index 21)
+		track.remove_point(22)
+		track.remove_point(21)
+		track.remove_point(-1)
+		track.remove_point(21)
+		self.assertEqual(removed, [22, 21])
+		self.assertEqual(track.n_points(), 21)
+		self.assertIsNone(track.get_highlight_point())
+
+	def test_image_remove_after_sort_and_duplicate_overlay_lifecycle(self):
+		osm, win = _make_offscreen_map(zoom=4)
+		try:
+			bg_digest = _pixbuf_digest(_capture_pixbuf(osm, win))
+			red = _solid_pixbuf(0xFF0000FF, size=8)
+			images = [osm.image_add_z(0.0, 0.0, red, (20 - i) % 5 - 2) for i in range(20)]
+			_capture_pixbuf(osm, win)
+
+			for im in reversed(images):
+				self.assertTrue(osm.image_remove(im))
+			self.assertFalse(osm.image_remove(images[0]))
+			self.assertEqual(_pixbuf_digest(_capture_pixbuf(osm, win)), bg_digest)
+
+			order_log = []
+			layers = [_CountingLayer(i, order_log) for i in range(10)]
+			for lyr in layers:
+				osm.layer_add(lyr)
+			osm.map_redraw()
+			self.assertEqual(order_log, list(range(10)))
+
+			# Duplicate track add keeps signals alive until second remove
+			tr = OsmGpsMap.MapTrack()
+			osm.track_add(tr)
+			osm.track_add(tr)
+			self.assertTrue(osm.track_remove(tr))
+			_flush()
+			before = layers[0].render_calls
+			tr.set_property("line-width", 5.0)
+			_flush()
+			self.assertGreater(layers[0].render_calls, before)
+
+			self.assertTrue(osm.track_remove(tr))
+			self.assertFalse(osm.track_remove(tr))
+			_flush()
+			before = layers[0].render_calls
+			tr.set_property("line-width", 6.0)
+			_flush()
+			self.assertEqual(layers[0].render_calls, before)
+
+			poly = OsmGpsMap.MapPolygon()
+			osm.polygon_add(poly)
+			osm.polygon_add(poly)
+			self.assertTrue(osm.polygon_remove(poly))
+			self.assertTrue(osm.polygon_remove(poly))
+			self.assertFalse(osm.polygon_remove(poly))
+			_flush()
+			before = layers[0].render_calls
+			poly.set_property("shaded", False)
+			poly.get_track().set_property("line-width", 7.0)
+			_flush()
+			self.assertEqual(layers[0].render_calls, before)
+
+			self.assertTrue(osm.layer_remove(layers[0]))
+			self.assertFalse(osm.layer_remove(layers[0]))
+			osm.layer_remove_all()
+		finally:
+			win.destroy()
+			_flush()
+
+	def test_offscreen_image_and_track_culling_pixel_exact(self):
+		osm_ref, win_ref = _make_offscreen_map(zoom=10, lat=0.0, lon=0.0, size=200)
+		osm_big, win_big = _make_offscreen_map(zoom=10, lat=0.0, lon=0.0, size=200)
+		try:
+			red = _solid_pixbuf(0xFF0000FF, size=16)
+			green = _solid_pixbuf(0x00FF00FF, size=16)
+			blue = _solid_pixbuf(0x0000FFFF, size=20)
+
+			for lat, lon, pb, xa, ya, z, rot in [
+				(0.0, 0.0, red, 0.5, 0.5, 0, 0.0),
+				(0.0, 0.0, green, 0.5, 0.5, 2, 35.0),
+				(0.05, 0.05, blue, 0.0, 1.0, 1, -45.0),
+				(0.13, 0.0, blue, 0.5, 0.5, 3, 20.0),
+			]:
+				im1 = osm_ref.image_add_with_alignment_z(lat, lon, pb, xa, ya, z)
+				im2 = osm_big.image_add_with_alignment_z(lat, lon, pb, xa, ya, z)
+				if rot:
+					im1.set_rotation(rot)
+					im2.set_rotation(rot)
+
+			for i in range(50):
+				im = osm_big.image_add_with_alignment_z(25.0 + i * 0.2, 25.0 + i * 0.2, red, 0.5, 0.5, i % 3)
+				if i % 5 == 0:
+					im.set_rotation(45.0)
+
+			# Diagonal segment whose endpoints are both outside viewport must still draw
+			def _build_onscreen_track():
+				tr = OsmGpsMap.MapTrack()
+				tr.set_property("editable", True)
+				for lat, lon in [(0.5, -0.5), (-0.5, 0.5), (0.0, 0.0), (0.04, 0.04)]:
+					tr.add_point(OsmGpsMap.MapPoint.new_degrees(lat, lon))
+				tr.set_highlight_point(tr.get_point(2))
+				return tr
+
+			osm_ref.track_add(_build_onscreen_track())
+			osm_big.track_add(_build_onscreen_track())
+
+			tr_far = OsmGpsMap.MapTrack()
+			tr_far.set_property("editable", True)
+			for i in range(50):
+				tr_far.add_point(OsmGpsMap.MapPoint.new_degrees(35.0 + i * 0.02, 40.0 + i * 0.02))
+			osm_big.track_add(tr_far)
+
+			ref_pb = _capture_pixbuf(osm_ref, win_ref)
+			self.assertNotEqual(_pixel_rgb(ref_pb, 100, 100), (204, 204, 204))
+			self.assertEqual(_pixbuf_digest(_capture_pixbuf(osm_big, win_big)), _pixbuf_digest(ref_pb))
+		finally:
+			win_ref.destroy()
+			win_big.destroy()
+			_flush()
+
+	def test_uri_markers_all_and_repeated(self):
+		tile_png = _png_bytes(0x336699FF)
+		servers = []
+		tmpdir = tempfile.TemporaryDirectory()
+		try:
+			def _start_server(paths):
+				def _handler(_srv, msg, path, _query):
+					paths.append(path)
+					msg.set_status(200, "OK")
+					msg.set_response("image/png", Soup.MemoryUse.COPY, tile_png)
+
+				srv = Soup.Server()
+				srv.add_handler("/", _handler)
+				srv.listen_local(0, Soup.ServerListenOptions.IPV4_ONLY)
+				servers.append(srv)
+				return srv.get_uris()[0].get_port()
+
+			def _spin_until(pred, timeout_us=2000000):
+				ctx = GLib.MainContext.default()
+				deadline = GLib.get_monotonic_time() + timeout_us
+				while GLib.get_monotonic_time() < deadline:
+					if pred():
+						return True
+					if ctx.pending():
+						ctx.iteration(False)
+					else:
+						GLib.usleep(5000)
+				return pred()
+
+			paths_a, paths_b = [], []
+			port_a, port_b = _start_server(paths_a), _start_server(paths_b)
+			pt = OsmGpsMap.MapPoint.new_degrees(10.0, 10.0)
+
+			osm_a = OsmGpsMap.Map(
+				repo_uri=f"http://127.0.0.1:{port_a}/z#Z/x#X/y#Y/s#S/#Z_#X-#Y_#S.png",
+				tile_cache=os.path.join(tmpdir.name, "a"),
+				auto_download=False,
+				max_zoom=18,
+			)
+			osm_a.download_maps(pt, pt, 3, 3)
+			self.assertTrue(_spin_until(lambda: osm_a.get_property("tiles-queued") == 0 and len(paths_a) >= 1))
+			self.assertEqual(paths_a, ["/z3/x4/y3/s15/3_4-3_15.png"])
+			osm_a.run_dispose()
+
+			osm_b = OsmGpsMap.Map(
+				repo_uri=f"http://127.0.0.1:{port_b}/r#R/q#Q/w#W/#Q_#W.png",
+				tile_cache=os.path.join(tmpdir.name, "b"),
+				auto_download=False,
+			)
+			osm_b.download_maps(pt, pt, 2, 2)
+			self.assertTrue(_spin_until(lambda: osm_b.get_property("tiles-queued") == 0 and len(paths_b) >= 1))
+			self.assertEqual(len(paths_b), 1)
+			self.assertRegex(paths_b[0], r"^/r[0-3]/qtrt/w12/trt_12\.png$")
+			osm_b.run_dispose()
+		finally:
+			_flush(100)
+			for srv in servers:
+				srv.disconnect()
+			tmpdir.cleanup()
+
+
+if __name__ == '__main__':
+	unittest.main()
