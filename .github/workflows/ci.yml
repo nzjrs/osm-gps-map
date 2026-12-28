@@ -8,7 +8,21 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cc: gcc
+          - os: ubuntu-latest
+            cc: clang
+          - os: ubuntu-24.04-arm
+            cc: gcc
+          - os: ubuntu-24.04-arm
+            cc: clang
+    env:
+      CC: ${{ matrix.cc }}
     steps:
       - uses: actions/checkout@v7
 
@@ -32,9 +46,13 @@ jobs:
             gir1.2-gtk-3.0 \
             gir1.2-gdkpixbuf-2.0 \
             xvfb
+          if [ "${{ matrix.cc }}" = "clang" ]; then
+            sudo apt-get install -y clang
+          fi
 
       - name: Build
         run: |
+          "$CC" --version
           ./autogen.sh --prefix=/usr
           make -j"$(nproc)"
 
@@ -47,10 +65,20 @@ jobs:
       - name: Install and run Python tests
         run: |
           sudo make install
-          xvfb-run --auto-servernum python3 -m unittest discover -v tests/
+          xvfb-run --auto-servernum python3 -W ignore::DeprecationWarning:gi.events -m unittest discover -v tests/
 
   windows:
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            msystem: UCRT64
+          - os: windows-latest
+            msystem: CLANG64
+          - os: windows-11-arm
+            msystem: CLANGARM64
     defaults:
       run:
         shell: msys2 {0}
@@ -63,18 +91,18 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: UCRT64
+          msystem: ${{ matrix.msystem }}
           update: true
-          install: >-
-            autoconf-archive
-            mingw-w64-ucrt-x86_64-autotools
-            mingw-w64-ucrt-x86_64-cc
-            mingw-w64-ucrt-x86_64-gobject-introspection
-            mingw-w64-ucrt-x86_64-gtk-doc
-            mingw-w64-ucrt-x86_64-gtk3
-            mingw-w64-ucrt-x86_64-libsoup3
-            mingw-w64-ucrt-x86_64-python-cairo
-            mingw-w64-ucrt-x86_64-python-gobject
+          install: autoconf-archive
+          pacboy: >-
+            autotools:p
+            cc:p
+            gobject-introspection:p
+            gtk-doc:p
+            gtk3:p
+            libsoup3:p
+            python-cairo:p
+            python-gobject:p
 
       - name: Build and install
         run: |
