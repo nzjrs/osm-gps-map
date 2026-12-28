@@ -88,6 +88,9 @@ AC_SUBST(LT_VERSION_INFO)
 
 GOBJECT_INTROSPECTION_REQS=0.10.0
 GOBJECT_INTROSPECTION_CHECK([$GOBJECT_INTROSPECTION_REQS])
+# Avoid C23 typeof(nullptr) in Clang 23+ headers that g-ir-scanner 1.86 cannot parse.
+AS_IF([test "x$GCC" = xyes], [GIR_CFLAGS="-std=gnu11"], [GIR_CFLAGS=""])
+AC_SUBST([GIR_CFLAGS])
 
 GTK_DOC_CHECK([1.12])
 
