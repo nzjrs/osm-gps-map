@@ -9,8 +9,10 @@ Changes in master
   * Reject non-256x256 tiles on download and cache load and guard failed parent tile upscales (Hubert Kowalski)
   * Zero-initialize GPS history user_data, fix duplicate-point track length, and preserve gps-track-width (now 0-100) across gps_clear() (Hubert Kowalski)
   * Redraw attached tracks on point-inserted and normalize osm_gps_map_image_set_rotation() into [-180, 180] with property notify (Hubert Kowalski)
+  * Validate proxy-uri before configuring libsoup-3 proxy resolution (treating empty strings as unset and warning on invalid URIs instead of hitting GLib-GIO criticals) (Hubert Kowalski)
   * API note: osm_gps_map_track_insert_point() now takes a const OsmGpsMapPoint * (binary compatible with 1.2.x; SONAME stays libosmgpsmap-1.0.so.1) (Hubert Kowalski)
   * Packager note: raise the GLib minimum from 2.16 to 2.70 to match libsoup-3.0 (Hubert Kowalski)
+  * Packager note: Python tests under tests/ optionally use python3-hypothesis for property-based checks (skipped automatically when absent outside CI) (Hubert Kowalski)
 
 Changes in 1.2.3
 ================

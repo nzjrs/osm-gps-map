@@ -43,6 +43,7 @@ jobs:
             python3-gi \
             python3-cairo \
             python3-gi-cairo \
+            python3-hypothesis \
             gir1.2-gtk-3.0 \
             gir1.2-gdkpixbuf-2.0 \
             xvfb
@@ -103,6 +104,7 @@ jobs:
             libsoup3:p
             python-cairo:p
             python-gobject:p
+            python-hypothesis:p
 
       - name: Build and install
         run: |
