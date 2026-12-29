@@ -27,6 +27,7 @@
  * (osm_gps_map_image_add()) at a specific location (a #OsmGpsMapPoint).
  **/
 
+#include <math.h>
 #include <gdk/gdk.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 
@@ -286,12 +287,23 @@ osm_gps_map_image_get_zorder(OsmGpsMapImage *object)
 
 float osm_gps_map_image_get_rotation(OsmGpsMapImage* object)
 {
+    g_return_val_if_fail (OSM_GPS_MAP_IS_IMAGE (object), 0.0f);
     return object->priv->rotation;
 }
 
 void osm_gps_map_image_set_rotation(OsmGpsMapImage* object, float rot)
 {
-    object->priv->rotation = rot;
+    g_return_if_fail (OSM_GPS_MAP_IS_IMAGE (object));
+    if (isfinite (rot)) {
+        rot = fmodf (rot, 360.0f);
+        if (rot > 180.0f)
+            rot -= 360.0f;
+        else if (rot < -180.0f)
+            rot += 360.0f;
+        if (rot == 0.0f)
+            rot = 0.0f;
+    }
+    g_object_set (object, "rotation", rot, NULL);
 }
 
 G_GNUC_INTERNAL int

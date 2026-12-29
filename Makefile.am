@@ -24,7 +24,7 @@ gladecatalog_DATA = osmgpsmap.xml
 endif
 
 # tests/test.py and osmgpsmap.xml ship in the tarball even if not installed.
-EXTRA_DIST = tests/test.py tests/test_clickable_tracks.py tests/test_container_and_culling.py tests/test_image_order.py tests/test_redraw_lifecycle.py tests/test_tile_cache_expiry.py tests/test_world_wrap.py osmgpsmap.xml
+EXTRA_DIST = tests/test.py tests/test_clickable_tracks.py tests/test_container_and_culling.py tests/test_image_order.py tests/test_invariants.py tests/test_redraw_lifecycle.py tests/test_tile_cache_expiry.py tests/test_world_wrap.py osmgpsmap.xml
 
 DISTCLEANFILES = gtk-doc.make
 

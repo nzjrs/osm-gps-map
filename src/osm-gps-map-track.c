@@ -604,8 +604,10 @@ osm_gps_map_track_get_highlight_color (OsmGpsMapTrack *track, GdkRGBA *color)
 double
 osm_gps_map_track_get_length(OsmGpsMapTrack* track)
 {
+    g_return_val_if_fail (OSM_GPS_MAP_IS_TRACK (track), 0.0);
+
     GSList* points = track->priv->track;
-    double ret = 0;
+    double ret = 0.0;
     OsmGpsMapPoint* point_a = NULL;
     OsmGpsMapPoint* point_b = NULL;
 
@@ -615,8 +617,15 @@ osm_gps_map_track_get_length(OsmGpsMapTrack* track)
         point_b = points->data;
         if(point_a)
         {
-            ret += acos(sin(point_a->rlat)*sin(point_b->rlat)
-                    + cos(point_a->rlat)*cos(point_b->rlat)*cos(point_b->rlon-point_a->rlon)) * 6371109; //the mean raduis of earth
+            double dlat = (double)point_b->rlat - (double)point_a->rlat;
+            double dlon = (double)point_b->rlon - (double)point_a->rlon;
+            double sin_dlat = sin (dlat * 0.5);
+            double sin_dlon = sin (dlon * 0.5);
+            double h = sin_dlat * sin_dlat +
+                       cos ((double)point_a->rlat) * cos ((double)point_b->rlat) *
+                       sin_dlon * sin_dlon;
+            h = CLAMP (h, 0.0, 1.0);
+            ret += 2.0 * atan2 (sqrt (h), sqrt (1.0 - h)) * 6371109.0; //the mean radius of earth
         }
         points = points->next;
     }

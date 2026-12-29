@@ -210,6 +210,7 @@ struct _OsmGpsMapPrivate
 
     OsmGpsMapPoint *gps;
     OsmGpsMapTrack *gps_track;
+    gfloat gps_track_width;
     gboolean gps_track_used;
 
     //additional images or tracks added to the map
@@ -511,6 +512,14 @@ osm_gps_map_tile_file_needs_download (const char *filename, guint expiry, gint64
     return (guint64)(now_sec - (gint64)st.st_mtime) >= (guint64)expiry;
 }
 
+static gboolean
+osm_gps_map_tile_pixbuf_is_valid (GdkPixbuf *pixbuf)
+{
+    return pixbuf != NULL &&
+           gdk_pixbuf_get_width (pixbuf) == TILESIZE &&
+           gdk_pixbuf_get_height (pixbuf) == TILESIZE;
+}
+
 static GdkPixbuf *
 osm_gps_map_decode_tile_bytes (GBytes *body)
 {
@@ -566,8 +575,17 @@ osm_gps_map_decode_tile_bytes (GBytes *body)
     close_ok = gdk_pixbuf_loader_close (loader, NULL);
     if (write_ok && close_ok) {
         pixbuf = gdk_pixbuf_loader_get_pixbuf (loader);
-        if (pixbuf)
-            g_object_ref (pixbuf);
+        if (pixbuf) {
+            if (osm_gps_map_tile_pixbuf_is_valid (pixbuf)) {
+                g_object_ref (pixbuf);
+            } else {
+                g_warning ("Error: Decoded tile has invalid size %dx%d (expected %dx%d)",
+                           gdk_pixbuf_get_width (pixbuf),
+                           gdk_pixbuf_get_height (pixbuf),
+                           TILESIZE, TILESIZE);
+                pixbuf = NULL;
+            }
+        }
     } else {
         g_warning ("Error: Decoding of image failed");
     }
@@ -1210,10 +1228,13 @@ osm_gps_map_blit_tile(OsmGpsMap *map, GdkPixbuf *pixbuf, cairo_t *cr, int offset
                                             map, pixbuf, tile_zoom,
                                             target_zoom, target_x, target_y);
 
-        osm_gps_map_blit_tile (map, pixmap_scaled, cr, offset_x, offset_y,
-                               target_zoom, target_x, target_y);
-
-        g_object_unref (pixmap_scaled);
+        if (pixmap_scaled) {
+            osm_gps_map_blit_tile (map, pixmap_scaled, cr, offset_x, offset_y,
+                                   target_zoom, target_x, target_y);
+            g_object_unref (pixmap_scaled);
+        } else {
+            draw_white_rectangle (cr, offset_x, offset_y, TILESIZE, TILESIZE);
+        }
     }
 }
 
@@ -1486,10 +1507,18 @@ osm_gps_map_load_cached_tile (OsmGpsMap *map, int zoom, int x, int y, gboolean *
         pixbuf = gdk_pixbuf_new_from_file (filename, NULL);
         if (pixbuf)
         {
-            tile = g_new0 (OsmCachedTile, 1);
-            tile->pixbuf = pixbuf;
-            g_hash_table_insert (priv->tile_cache, filename, tile);
-            filename = NULL;
+            if (osm_gps_map_tile_pixbuf_is_valid (pixbuf)) {
+                tile = g_new0 (OsmCachedTile, 1);
+                tile->pixbuf = pixbuf;
+                g_hash_table_insert (priv->tile_cache, filename, tile);
+                filename = NULL;
+            } else {
+                g_warning ("Error: Cached tile has invalid size %dx%d (expected %dx%d)",
+                           gdk_pixbuf_get_width (pixbuf),
+                           gdk_pixbuf_get_height (pixbuf),
+                           TILESIZE, TILESIZE);
+                g_clear_object (&pixbuf);
+            }
         }
     }
 
@@ -1564,6 +1593,9 @@ osm_gps_map_render_tile_upscaled (OsmGpsMap *map, GdkPixbuf *big, int zoom_big,
     int zoom_diff;
 
     /* get a Pixbuf for the area to magnify */
+    if (!big)
+        return NULL;
+
     zoom_diff = zoom - zoom_big;
 
     g_debug ("Upscaling by %d levels into tile %d,%d", zoom_diff, x, y);
@@ -1582,8 +1614,14 @@ osm_gps_map_render_tile_upscaled (OsmGpsMap *map, GdkPixbuf *big, int zoom_big,
         area_x = wrap_mod (floor_div_pow2 (x, shift), TILESIZE);
         area_y = wrap_mod (floor_div_pow2 (y, shift), TILESIZE);
     }
+    if (area_x < 0 || area_y < 0 || area_size <= 0 ||
+        area_x > gdk_pixbuf_get_width (big) - area_size ||
+        area_y > gdk_pixbuf_get_height (big) - area_size)
+        return NULL;
     area = gdk_pixbuf_new_subpixbuf (big, area_x, area_y,
                                      area_size, area_size);
+    if (!area)
+        return NULL;
     pixbuf = gdk_pixbuf_scale_simple (area, TILESIZE, TILESIZE,
                                       GDK_INTERP_NEAREST);
     g_object_unref (area);
@@ -2674,7 +2712,20 @@ on_track_changed (OsmGpsMapTrack *track, GParamSpec *pspec, OsmGpsMap *map)
         disconnect_track_signals (track, map);
         return;
     }
-    osm_gps_map_map_redraw_idle (map);
+    g_object_ref (map);
+    if (track == map->priv->gps_track &&
+        pspec && g_strcmp0 (pspec->name, "line-width") == 0) {
+        gfloat width = map->priv->gps_track_width;
+        g_object_get (track, "line-width", &width, NULL);
+        if (width != map->priv->gps_track_width) {
+            map->priv->gps_track_width = width;
+            if (!map->priv->is_disposed)
+                g_object_notify (G_OBJECT (map), "gps-track-width");
+        }
+    }
+    if (!map->priv->is_disposed)
+        osm_gps_map_map_redraw_idle (map);
+    g_object_unref (map);
 }
 
 static void
@@ -2690,6 +2741,16 @@ cancel_point_drag (OsmGpsMapPrivate *priv, OsmGpsMapTrack *track)
     priv->drag_point = NULL;
     priv->drag_track = NULL;
     priv->is_button_down = FALSE;
+}
+
+static void
+on_track_point_inserted (OsmGpsMapTrack *track, int pos, OsmGpsMap *map)
+{
+    if (!map_references_track (map->priv, track)) {
+        disconnect_track_signals (track, map);
+        return;
+    }
+    osm_gps_map_map_redraw_idle (map);
 }
 
 static void
@@ -2709,6 +2770,7 @@ track_disconnect_raw (gpointer track, OsmGpsMap *map)
     g_object_weak_unref (G_OBJECT (track), on_track_finalized, map);
     g_signal_handlers_disconnect_by_func (track, G_CALLBACK (on_gps_point_added), map);
     g_signal_handlers_disconnect_by_func (track, G_CALLBACK (on_track_changed), map);
+    g_signal_handlers_disconnect_by_func (track, G_CALLBACK (on_track_point_inserted), map);
     g_signal_handlers_disconnect_by_func (track, G_CALLBACK (on_track_point_removed), map);
 }
 
@@ -2729,6 +2791,7 @@ connect_track_signals (OsmGpsMapTrack *track, OsmGpsMap *map)
     g_object_weak_ref (G_OBJECT (track), on_track_finalized, map);
     g_signal_connect (track, "point-added", G_CALLBACK (on_gps_point_added), map);
     g_signal_connect (track, "notify", G_CALLBACK (on_track_changed), map);
+    g_signal_connect (track, "point-inserted", G_CALLBACK (on_track_point_inserted), map);
     g_signal_connect (track, "point-removed", G_CALLBACK (on_track_point_removed), map);
 }
 
@@ -2771,6 +2834,7 @@ osm_gps_map_init (OsmGpsMap *object)
     priv->pixmap = NULL;
 
     priv->gps = osm_gps_map_point_new_radians(0.0, 0.0);
+    priv->gps_track_width = 4.0f;
     priv->gps_track_used = FALSE;
     priv->gps_heading = OSM_GPS_MAP_INVALID;
 
@@ -3178,9 +3242,15 @@ osm_gps_map_set_property (GObject *object, guint prop_id, const GValue *value, G
             center_coord_update(map);
             break;
         case PROP_GPS_TRACK_WIDTH:
-            g_object_set (priv->gps_track,
-                    "line-width", g_value_get_float (value),
-                    NULL);
+            priv->gps_track_width = g_value_get_float (value);
+            if (priv->gps_track) {
+                gfloat current = priv->gps_track_width;
+                g_object_get (priv->gps_track, "line-width", &current, NULL);
+                if (current != priv->gps_track_width)
+                    g_object_set (priv->gps_track,
+                            "line-width", priv->gps_track_width,
+                            NULL);
+            }
             break;
         case PROP_GPS_POINT_R1:
             priv->ui_gps_point_inner_radius = g_value_get_int (value);
@@ -3296,8 +3366,9 @@ osm_gps_map_get_property (GObject *object, guint prop_id, GValue *value, GParamS
             g_value_set_int(value, priv->tile_queue ? g_hash_table_size(priv->tile_queue) : 0);
             break;
         case PROP_GPS_TRACK_WIDTH: {
-            gfloat f;
-            g_object_get (priv->gps_track, "line-width", &f, NULL);
+            gfloat f = priv->gps_track_width;
+            if (priv->gps_track)
+                g_object_get (priv->gps_track, "line-width", &f, NULL);
             g_value_set_float (value, f);
             } break;
         case PROP_GPS_POINT_R1:
@@ -4352,7 +4423,7 @@ osm_gps_map_class_init (OsmGpsMapClass *klass)
                                      g_param_spec_float ("gps-track-width",
                                                          "gps-track-width",
                                                          "The width of the lines drawn for the gps track",
-                                                         1.0,       /* minimum property value */
+                                                         0.0,       /* minimum property value */
                                                          100.0,     /* maximum property value */
                                                          4.0,
                                                          G_PARAM_READABLE | G_PARAM_WRITABLE | G_PARAM_CONSTRUCT));
@@ -5139,13 +5210,25 @@ osm_gps_map_gps_clear (OsmGpsMap *map)
 {
     OsmGpsMapPrivate *priv;
     OsmGpsMapTrack *old_track;
+    gfloat width;
+    gboolean width_changed = FALSE;
 
     g_return_if_fail (OSM_GPS_MAP_IS_MAP (map));
     priv = map->priv;
+    if (priv->is_disposed)
+        return;
 
     g_object_ref (map);
     old_track = priv->gps_track;
-    priv->gps_track = osm_gps_map_track_new ();
+    width = priv->gps_track_width;
+    if (old_track) {
+        g_object_get (old_track, "line-width", &width, NULL);
+        width_changed = (width != priv->gps_track_width);
+    }
+    priv->gps_track_width = width;
+    priv->gps_track = g_object_new (OSM_TYPE_GPS_MAP_TRACK,
+                                    "line-width", width,
+                                    NULL);
     connect_track_signals (priv->gps_track, map);
     if (old_track) {
         if (!map_references_track (priv, old_track)) {
@@ -5154,6 +5237,8 @@ osm_gps_map_gps_clear (OsmGpsMap *map)
         }
         g_object_unref (old_track);
     }
+    if (width_changed && !priv->is_disposed)
+        g_object_notify (G_OBJECT (map), "gps-track-width");
     if (!priv->is_disposed)
         osm_gps_map_map_redraw_idle (map);
     g_object_unref (map);
@@ -5205,7 +5290,7 @@ osm_gps_map_gps_add (OsmGpsMap *map, float latitude, float longitude, float head
 
     /* If trip marker add to list of gps points */
     if (priv->trip_history_record_enabled) {
-        OsmGpsMapPoint point;
+        OsmGpsMapPoint point = { 0 };
         osm_gps_map_point_set_degrees (&point, latitude, longitude);
         /* this will cause a redraw to be scheduled */
         osm_gps_map_track_add_point (priv->gps_track, &point);
