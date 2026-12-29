@@ -3160,20 +3160,23 @@ osm_gps_map_set_property (GObject *object, guint prop_id, const GValue *value, G
             g_free(priv->repo_uri);
             priv->repo_uri = g_value_dup_string (value);
             break;
-        case PROP_PROXY_URI:
-            if ( g_value_get_string(value) ) {
-                g_free(priv->proxy_uri);
-                priv->proxy_uri = g_value_dup_string (value);
-                g_debug("Setting proxy server: %s", priv->proxy_uri);
+        case PROP_PROXY_URI: {
+            const gchar *proxy_uri = g_value_get_string (value);
+            g_clear_pointer (&priv->proxy_uri, g_free);
+            if (proxy_uri && *proxy_uri) {
+                if (g_uri_is_valid (proxy_uri, G_URI_FLAGS_NONE, NULL)) {
+                    priv->proxy_uri = g_strdup (proxy_uri);
+                    g_debug("Setting proxy server");
 
-                GProxyResolver *resolver = g_simple_proxy_resolver_new(priv->proxy_uri, NULL);
-                soup_session_set_proxy_resolver(priv->soup_session, resolver);
-                g_object_unref(resolver);
-            } else {
-                g_free(priv->proxy_uri);
-                priv->proxy_uri = NULL;
+                    GProxyResolver *resolver = g_simple_proxy_resolver_new(priv->proxy_uri, NULL);
+                    soup_session_set_proxy_resolver(priv->soup_session, resolver);
+                    g_object_unref(resolver);
+                } else {
+                    g_warning ("Invalid proxy-uri");
+                }
             }
             break;
+        }
         case PROP_USER_AGENT:
             g_free(priv->user_agent);
             if ( g_value_get_string(value) ) {

@@ -80,6 +80,21 @@ Then:
 ./autogen.sh && make && sudo make install
 ```
 
+### Running Tests
+
+The Python test suite in `tests/` is not installed by `make install` and is not required to build the library. On Debian or Ubuntu, install the test dependencies (plus optional `python3-hypothesis` for property-based tests, which are skipped automatically when absent outside CI):
+
+```
+sudo apt install python3-gi python3-cairo python3-gi-cairo \
+  gir1.2-gtk-3.0 gir1.2-gdkpixbuf-2.0 xvfb python3-hypothesis
+```
+
+Then run:
+
+```
+xvfb-run -a python3 -m unittest discover -v tests/
+```
+
 {% if site.data.releases.latest and site.data.releases.latest.changes.size > 0 %}
 ## News
 

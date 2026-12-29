@@ -2,6 +2,7 @@
 import ctypes
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -21,6 +22,58 @@ gi.require_version('OsmGpsMap', '1.0')
 gi.require_foreign('cairo')
 
 from gi.repository import Gdk, GdkPixbuf, GLib, GObject, Gtk, Soup, OsmGpsMap
+_HAS_HYPOTHESIS = True
+try:
+	os.environ.setdefault("HYPOTHESIS_STORAGE_DIRECTORY", os.path.join(tempfile.gettempdir(), "osm-gps-map-hypothesis"))
+	from hypothesis import HealthCheck, given, settings, strategies as st
+	from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule, run_state_machine_as_test
+except ModuleNotFoundError as exc:
+	if exc.name != "hypothesis" or os.environ.get("CI", "").strip().lower() not in ("", "0", "false", "no"):
+		raise
+	_HAS_HYPOTHESIS = False
+	_noop = lambda *_a, **_kw: (lambda fn: fn)
+	class _DummySt:
+		def __getattr__(self, _name):
+			return lambda *_a, **_kw: self
+	class HealthCheck:
+		too_slow = function_scoped_fixture = None
+	st = _DummySt()
+	settings = invariant = precondition = rule = _noop
+	given = lambda *_a, **_kw: unittest.skip("hypothesis not installed")
+	RuleBasedStateMachine = object
+
+_PROP_SETTINGS = settings(database=None, deadline=None, derandomize=(os.environ.get("OSM_PROP_FUZZ") != "1"), suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture])
+_LATS = st.floats(-90.0, 90.0, allow_nan=False, allow_infinity=False)
+_LONS = st.floats(-180.0, 180.0, allow_nan=False, allow_infinity=False)
+_WIDTHS = st.floats(0.0, 100.0, allow_nan=False, allow_infinity=False, width=32)
+_TEXT_NO_NUL = st.text(alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="\x00"), max_size=36)
+_F32_ANY = st.floats(allow_nan=True, allow_infinity=True, width=32)
+_IDX = st.integers(0, 64)
+
+
+def _g_object_set_pointer(obj, prop_name, target):
+	libname = (shutil.which("libgobject-2.0-0.dll") or "libgobject-2.0-0.dll") if os.name == "nt" else "libgobject-2.0.so.0"
+	gobj = ctypes.CDLL(libname)
+	gobj.g_object_set.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
+	gobj.g_object_ref.argtypes = [ctypes.c_void_p]
+	gobj.g_object_ref.restype = ctypes.c_void_p
+	ptr = hash(target) if target is not None else 0
+	if target is not None:
+		gobj.g_object_ref(ptr)
+	gobj.g_object_set(hash(obj), prop_name.encode("ascii"), ptr, None)
+
+
+def _make_sm_map(size=128, **kw):
+	osm = OsmGpsMap.Map(map_source=OsmGpsMap.MapSource_t.NULL, tile_cache="none://", auto_download=False, **kw)
+	osm.set_center_and_zoom(0.0, 0.0, 4)
+	win = Gtk.OffscreenWindow()
+	win.set_default_size(size, size)
+	win.add(osm)
+	win.show_all()
+	layer = _CountingLayer()
+	osm.layer_add(layer)
+	_flush()
+	return osm, win, layer
 
 
 def _png_bytes(rgba, size=256):
@@ -126,10 +179,39 @@ class TestInvariants(unittest.TestCase):
 	def tearDown(self):
 		for win in self.windows:
 			win.destroy()
+		for obj in getattr(self, "_cleanup_objs", ()):
+			obj.destroy()
 		_flush(50)
 		for srv in self.servers:
+			for psrv, msg in getattr(self, "_paused_msgs", ()):
+				if psrv is srv:
+					srv.unpause_message(msg)
 			srv.disconnect()
+		self._paused_msgs = []
 		self._tmpdir.cleanup()
+
+	def _shared_map(self, attr, size=None, **kwargs):
+		osm = getattr(self, attr, None)
+		if osm is None:
+			osm = OsmGpsMap.Map(
+				map_source=OsmGpsMap.MapSource_t.NULL,
+				tile_cache="none://",
+				auto_download=False,
+				**kwargs,
+			)
+			if size is not None:
+				w, h = size
+				osm.set_size_request(w, h)
+				win = Gtk.OffscreenWindow()
+				win.set_default_size(w, h)
+				win.add(osm)
+				win.show_all()
+				self.windows.append(win)
+				_flush()
+			else:
+				self._cleanup_objs = getattr(self, "_cleanup_objs", []) + [osm]
+			setattr(self, attr, osm)
+		return osm
 
 	def _start_server(self, handler):
 		server = Soup.Server()
@@ -569,6 +651,348 @@ class TestInvariants(unittest.TestCase):
 		old3.thaw_notify()
 		_flush()
 		self.assertEqual(fired3, [14.0])
+
+	@settings(_PROP_SETTINGS, max_examples=50)
+	@given(st.lists(st.tuples(_LATS, _LONS), max_size=10), _LATS, _LONS)
+	def test_prop_track_length_axioms(self, coords, lat, lon):
+		def _len(pts):
+			t = OsmGpsMap.MapTrack()
+			for p in pts:
+				t.add_point(p)
+			return t.get_length()
+		p = OsmGpsMap.MapPoint.new_degrees(lat, lon)
+		self.assertEqual(_len([p, p]), 0.0)
+		d_anti = _len([p, OsmGpsMap.MapPoint.new_degrees(-lat, lon - 180.0 if lon >= 0.0 else lon + 180.0)])
+		self.assertTrue(math.isfinite(d_anti))
+		self.assertAlmostEqual(d_anti, math.pi * 6371109.0, delta=10.0)
+		pts = [OsmGpsMap.MapPoint.new_degrees(a, b) for a, b in coords]
+		d_fwd = _len(pts)
+		self.assertTrue(math.isfinite(d_fwd) and d_fwd >= 0.0)
+		tol = max(1e-4, 1e-7 * d_fwd)
+		self.assertLessEqual(abs(d_fwd - _len(pts[::-1])), tol)
+		if pts:
+			i = len(pts) // 2
+			self.assertLessEqual(abs(d_fwd - _len(pts[:i] + [pts[i]] + pts[i:])), tol)
+		if len(pts) >= 3:
+			self.assertLessEqual(_len([pts[0], pts[-1]]), d_fwd + max(1.0, 1e-6 * d_fwd))
+
+	@settings(_PROP_SETTINGS, max_examples=60)
+	@given(st.floats(allow_nan=False, allow_infinity=False, width=32))
+	def test_prop_image_rotation_normalization(self, raw):
+		im, events = OsmGpsMap.MapImage(), []
+		im.connect("notify::rotation", lambda *_: events.append(im.props.rotation))
+		im.set_rotation(raw)
+		rot = im.get_rotation()
+		self.assertTrue(math.isfinite(rot) and -180.0 <= rot <= 180.0)
+		if rot == 0.0:
+			self.assertGreater(math.copysign(1.0, rot), 0.0)
+		self.assertEqual((im.props.rotation, events), (rot, [rot]))
+		exp = math.fmod(raw, 360.0)
+		if exp > 180.0:
+			exp -= 360.0
+		elif exp < -180.0:
+			exp += 360.0
+		if exp == 0.0:
+			exp = 0.0
+		exp = struct.unpack("f", struct.pack("f", exp))[0]
+		self.assertEqual(rot, exp)
+
+	@settings(_PROP_SETTINGS, max_examples=35)
+	@given(_LATS, _LONS, _LATS, _LONS, st.integers(0, 22), st.integers(-5000, 5000), st.integers(0, 319), st.integers(0, 219), st.integers(0, 10))
+	def test_prop_projection_bbox_wrap_and_zoom(self, lat1, lon1, lat2, lon2, zoom, dx, sx, sy, zoff):
+		osm = self._shared_map("_proj_map", size=(320, 220), max_zoom=19)
+		min_z, max_z, alloc = osm.props.min_zoom, osm.props.max_zoom, osm.get_allocation()
+		for args in ((lat1, lat2, lon1, lon2), (lat1, lat1, lon1, lon1)):
+			osm.zoom_fit_bbox(*args)
+			self.assertTrue(math.isfinite(osm.props.latitude) and math.isfinite(osm.props.longitude))
+			self.assertTrue(min_z <= osm.props.zoom <= max_z)
+		z = max(min_z, min(max_z, zoom))
+		osm.set_center_and_zoom(lat1, lon1, z)
+		pos = (osm.props.map_x, osm.props.map_y)
+		osm.map_redraw()
+		self.assertEqual((osm.props.map_x, osm.props.map_y), pos)
+		osm.scroll(dx, 0)
+		p1, p2 = osm.get_bbox()
+		blat1, blon1 = p1.get_degrees()
+		blat2, blon2 = p2.get_degrees()
+		self.assertTrue(all(math.isfinite(v) for v in (blat1, blon1, blat2, blon2)))
+		self.assertTrue(blat1 >= blat2 - 1e-4 and blon1 <= blon2)
+		world_px = 256 << z
+		if alloc.width >= world_px:
+			self.assertAlmostEqual(blon1, -180.0, delta=1e-3)
+			self.assertAlmostEqual(blon2, 180.0, delta=1e-3)
+		pt = osm.convert_screen_to_geographic(sx, sy)
+		glat, glon = pt.get_degrees()
+		self.assertTrue(math.isfinite(glat) and -90.0 <= glat <= 90.0)
+		self.assertTrue(math.isfinite(glon) and -180.001 <= glon <= 180.001)
+		rx, ry = osm.convert_geographic_to_screen(pt)
+		dx_rt = abs(rx - sx)
+		if world_px <= alloc.width:
+			dx_rt = min(dx_rt, abs(dx_rt - world_px))
+		self.assertLessEqual(dx_rt, 10)
+		if 0 < osm.props.map_y + sy < world_px:
+			y_tol = 10 + int(math.ceil(world_px * 4e-8 / max(0.02, math.cos(math.radians(glat)))))
+			self.assertLessEqual(abs(ry - sy), y_tol)
+		osm.set_zoom_offset(zoff)
+		osm.map_redraw()
+		osm.set_zoom_offset(0)
+
+	@settings(_PROP_SETTINGS, max_examples=30)
+	@given(st.one_of(st.none(), st.just(""), _TEXT_NO_NUL, st.integers(1, 65535).map(lambda p: f"http://127.0.0.1:{p}")), st.one_of(st.none(), _TEXT_NO_NUL))
+	def test_prop_proxy_uri_and_user_agent(self, proxy_uri, user_agent):
+		osm = OsmGpsMap.Map(map_source=OsmGpsMap.MapSource_t.NULL, proxy_uri=proxy_uri, tile_cache="none://", auto_download=False)
+		try:
+			try:
+				valid = bool(proxy_uri and GLib.Uri.is_valid(proxy_uri, GLib.UriFlags.NONE))
+			except GLib.Error:
+				valid = False
+			self.assertEqual(osm.props.proxy_uri, proxy_uri if valid else None)
+			osm.props.user_agent = user_agent
+			self.assertEqual(osm.props.user_agent, user_agent)
+			osm.props.user_agent = None
+			self.assertIsNone(osm.props.user_agent)
+		finally:
+			osm.destroy()
+
+	@settings(_PROP_SETTINGS, max_examples=25)
+	@given(_F32_ANY, _F32_ANY, _F32_ANY, _F32_ANY, st.integers(-5, 30), st.integers(-5, 30))
+	def test_prop_download_maps_guards(self, lat1, lon1, lat2, lon2, z1, z2):
+		null_osm = self._shared_map("_dl_null_map")
+		null_osm.download_maps(OsmGpsMap.MapPoint.new_degrees(lat1, lon1), OsmGpsMap.MapPoint.new_degrees(lat2, lon2), z1, z2)
+		self.assertEqual(null_osm.props.tiles_queued, 0)
+
+		osm = getattr(self, "_dl_map", None)
+		if osm is None:
+			self._paused_msgs = []
+			def handler(srv, msg, _path, _query):
+				msg.set_status(Soup.Status.NO_CONTENT, None)
+				srv.pause_message(msg)
+				self._paused_msgs.append((srv, msg))
+			_, port = self._start_server(handler)
+			repo_uri = f"http://127.0.0.1:{port}/#Z/#X/#Y.png"
+			# Isolate each prefetch guard: nx > 128, ny > 128, and nx*ny > 10000
+			hi_osm = OsmGpsMap.Map(repo_uri=repo_uri, tile_cache=self.cache_dir, auto_download=False, max_zoom=18)
+			try:
+				for (la1, lo1), (la2, lo2), zs, ze in (
+					((0.0, -180.0), (0.0, 180.0), 8, 8),
+					((-80.0, 0.0), (80.0, 0.0), 8, 8),
+					((-85.0, -180.0), (85.0, 180.0), 7, 7),
+				):
+					hi_osm.download_maps(OsmGpsMap.MapPoint.new_degrees(la1, lo1), OsmGpsMap.MapPoint.new_degrees(la2, lo2), zs, ze)
+					self.assertEqual(hi_osm.props.tiles_queued, 0)
+			finally:
+				hi_osm.destroy()
+			# Cap fuzz map at max_zoom=4 (<=341 tiles) to avoid libsoup3 O(n^2) cancel drain
+			osm = OsmGpsMap.Map(repo_uri=repo_uri, tile_cache=self.cache_dir, auto_download=False, max_zoom=4)
+			self._cleanup_objs = getattr(self, "_cleanup_objs", []) + [osm]
+			self._dl_map = osm
+
+		osm.download_maps(OsmGpsMap.MapPoint.new_degrees(lat1, lon1), OsmGpsMap.MapPoint.new_degrees(lat2, lon2), z1, z2)
+		if not all(math.isfinite(v) for v in (lat1, lon1, lat2, lon2)):
+			self.assertEqual(osm.props.tiles_queued, 0)
+		else:
+			max_tiles = sum(1 << (2 * z) for z in range(osm.props.min_zoom, osm.props.max_zoom + 1))
+			self.assertLessEqual(osm.props.tiles_queued, max_tiles)
+			osm.download_cancel_all()
+			self.assertTrue(_spin_until(lambda: osm.props.tiles_queued == 0, timeout_us=5000000))
+			self.assertEqual(osm.props.tiles_queued, 0)
+
+	@unittest.skipUnless(_HAS_HYPOTHESIS, "hypothesis not installed")
+	def test_state_track_ring_buffer(self):
+		run_state_machine_as_test(_TrackStateMachine, settings=settings(_PROP_SETTINGS, max_examples=15, stateful_step_count=25))
+
+	@unittest.skipUnless(_HAS_HYPOTHESIS, "hypothesis not installed")
+	def test_state_overlay_and_gps(self):
+		run_state_machine_as_test(_OverlayStateMachine, settings=settings(_PROP_SETTINGS, max_examples=12, stateful_step_count=25))
+
+
+class _TrackStateMachine(RuleBasedStateMachine):
+	def __init__(self):
+		super().__init__()
+		self.osm, self.win, self.layer = _make_sm_map()
+		self.track = OsmGpsMap.MapTrack()
+		self.osm.track_add(self.track)
+		self.model, self.hl, self.counts, self.exp = [], None, [0, 0, 0], [0, 0, 0]
+		for i, sig in enumerate(("point-added", "point-inserted", "point-removed")):
+			self.track.connect(sig, lambda *_a, idx=i: self.counts.__setitem__(idx, self.counts[idx] + 1))
+
+	@rule(lat=_LATS, lon=_LONS, pos=st.one_of(st.none(), st.integers(-3, 30)))
+	def put_point(self, lat, lon, pos):
+		pt, before = OsmGpsMap.MapPoint.new_degrees(lat, lon), self.layer.render_calls
+		orig = pt.get_radians()
+		if pos is None:
+			self.track.add_point(pt)
+			self.model.append(orig)
+			self.exp[0] += 1
+		else:
+			self.track.insert_point(pt, pos)
+			idx = len(self.model) if (pos < 0 or pos > len(self.model)) else pos
+			self.model.insert(idx, orig)
+			if self.hl is not None and idx <= self.hl:
+				self.hl += 1
+			self.exp[1] += 1
+		_flush()
+		assert pt.get_radians() == orig and self.layer.render_calls > before
+
+	@rule(pos=st.integers(-3, 30))
+	def remove_point(self, pos):
+		before = self.layer.render_calls
+		self.track.remove_point(pos)
+		_flush()
+		if 0 <= pos < len(self.model):
+			assert self.layer.render_calls > before
+			self.model.pop(pos)
+			self.hl = None if self.hl == pos else (self.hl - 1 if self.hl is not None and pos < self.hl else self.hl)
+			self.exp[2] += 1
+
+	@rule(idx=st.one_of(st.none(), _IDX))
+	def set_highlight(self, idx):
+		if idx is None or not self.model:
+			self.track.set_highlight_point(None)
+			self.hl = None
+		else:
+			i = idx % len(self.model)
+			self.track.set_highlight_point(self.track.get_point(i))
+			self.hl = next(j for j, xy in enumerate(self.model) if xy == self.model[i])
+		_flush()
+
+	@invariant()
+	def check_model(self):
+		pts = self.track.get_points()
+		assert self.track.n_points() == len(self.model) == len(pts) and self.counts == self.exp
+		for i, exp in enumerate(self.model):
+			assert self.track.get_point(i).get_radians() == exp and pts[i].get_radians() == exp
+		hl = self.track.get_highlight_point()
+		assert (hl is None) if self.hl is None else (hl is not None and hl.get_radians() == self.model[self.hl])
+
+	def teardown(self):
+		try:
+			assert self.osm.track_remove(self.track)
+			_flush()
+			base, pt = self.layer.render_calls, OsmGpsMap.MapPoint.new_degrees(1.0, 2.0)
+			for fn in (lambda: self.track.add_point(pt), lambda: self.track.insert_point(pt, 0), lambda: self.track.remove_point(0)):
+				fn()
+			_flush()
+			assert self.layer.render_calls == base
+		finally:
+			self.win.destroy()
+			_flush(20)
+
+
+class _OverlayStateMachine(RuleBasedStateMachine):
+	def __init__(self):
+		super().__init__()
+		self.osm, self.win, self.layer = _make_sm_map(record_trip_history=True)
+		self.pb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 8, 8)
+		self.pb.fill(0x00FF00FF)
+		self.images, self.tracks, self.polys, self.all_tracks, self.w_ev = [], [], [], [], []
+		self.osm.connect("notify::gps-track-width", lambda *_: self.w_ev.append(self.osm.props.gps_track_width))
+
+	def _rm(self, lst, idx, fn):
+		item = lst.pop(idx % len(lst))
+		assert fn(item) is True and (item in lst or fn(item) is False)
+
+	def _active(self):
+		return set(self.tracks) | {t for p in self.polys if (t := p.get_track()) is not None}
+
+	@rule(lat=_LATS, lon=_LONS, heading=st.floats(0.0, 360.0, allow_nan=False, allow_infinity=False, width=32))
+	def gps_add(self, lat, lon, heading):
+		self.osm.gps_add(lat, lon, heading)
+		t = self.osm.gps_get_track()
+		assert t.get_point(t.n_points() - 1).get_user_data() in (None, 0)
+
+	@rule()
+	def gps_clear(self):
+		w = self.osm.props.gps_track_width
+		self.w_ev.clear()
+		self.osm.gps_clear()
+		assert self.osm.props.gps_track_width == w and self.w_ev == []
+
+	@rule(w=_WIDTHS, on_map=st.booleans(), freeze_clear=st.booleans())
+	def set_width(self, w, on_map, freeze_clear):
+		if freeze_clear:
+			old = self.osm.gps_get_track()
+			old.freeze_notify()
+			old.props.line_width = w
+			self.osm.gps_clear()
+			old.thaw_notify()
+			assert self.osm.props.gps_track_width == struct.unpack("f", struct.pack("f", w))[0]
+		elif on_map:
+			self.osm.props.gps_track_width = w
+		else:
+			self.osm.gps_get_track().props.line_width = w
+
+	@rule(lat=_LATS, lon=_LONS, z=st.integers(-100, 100))
+	def add_image(self, lat, lon, z):
+		self.images.append(self.osm.image_add_z(lat, lon, self.pb, z))
+
+	@precondition(lambda self: bool(self.images))
+	@rule(idx=_IDX, z=st.integers(-100, 100))
+	def mutate_zorder(self, idx, z):
+		im = self.images[idx % len(self.images)]
+		im.props.z_order = z
+		assert im.props.z_order == z
+
+	@rule(kind=st.sampled_from(["track", "poly"]), dup=st.booleans(), idx=_IDX)
+	def add_or_dup(self, kind, dup, idx):
+		lst, add = (self.tracks, self.osm.track_add) if kind == "track" else (self.polys, self.osm.polygon_add)
+		obj = lst[idx % len(lst)] if (dup and lst) else (OsmGpsMap.MapTrack() if kind == "track" else OsmGpsMap.MapPolygon())
+		add(obj)
+		lst.append(obj)
+		t = obj if kind == "track" else obj.get_track()
+		if t is not None and t not in self.all_tracks:
+			self.all_tracks.append(t)
+
+	@rule(kind=st.sampled_from(["image", "track", "poly"]), idx=_IDX)
+	def remove_overlay(self, kind, idx):
+		lst, rm = {"image": (self.images, self.osm.image_remove), "track": (self.tracks, self.osm.track_remove), "poly": (self.polys, self.osm.polygon_remove)}[kind]
+		if lst:
+			self._rm(lst, idx, rm)
+
+	@precondition(lambda self: bool(self.polys))
+	@rule(idx=_IDX, mode=st.sampled_from(["new", "shared", "none"]), freeze=st.booleans(), tidx=_IDX)
+	def swap_poly_track(self, idx, mode, freeze, tidx):
+		p = self.polys[idx % len(self.polys)]
+		new_t = OsmGpsMap.MapTrack() if mode == "new" else (self.all_tracks[tidx % len(self.all_tracks)] if (mode == "shared" and self.all_tracks) else None)
+		if mode == "new":
+			self.all_tracks.append(new_t)
+		if freeze:
+			p.freeze_notify()
+		_g_object_set_pointer(p, "track", new_t)
+		if freeze:
+			p.thaw_notify()
+		assert p.get_track() is new_t
+
+	@precondition(lambda self: bool(self.all_tracks))
+	@rule(idx=_IDX)
+	def probe_track_redraw(self, idx):
+		t = self.all_tracks[idx % len(self.all_tracks)]
+		_flush()
+		before = self.layer.render_calls
+		t.add_point(OsmGpsMap.MapPoint.new_degrees(1.0, 2.0))
+		_flush()
+		assert (self.layer.render_calls > before) if t in self._active() else (self.layer.render_calls == before)
+
+	@invariant()
+	def check_width_sync(self):
+		w = self.osm.props.gps_track_width
+		assert 0.0 <= w <= 100.0 and w == self.osm.gps_get_track().props.line_width
+
+	def teardown(self):
+		try:
+			for lst, rm in ((self.tracks, self.osm.track_remove), (self.polys, self.osm.polygon_remove), (self.images, self.osm.image_remove)):
+				for x in lst:
+					assert rm(x) is True
+				lst.clear()
+			_flush()
+			base = self.layer.render_calls
+			for t in self.all_tracks:
+				t.add_point(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+			_flush()
+			assert self.layer.render_calls == base
+		finally:
+			self.win.destroy()
+			_flush(20)
 
 
 if __name__ == "__main__":

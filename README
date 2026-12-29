@@ -5,3 +5,22 @@ display.
 osm-gps-map Downloads map data from a number of websites, including
 openstreetmap.org, openaerialmap.org and others and can be used to build
 desktop mapping or geolocation applications.
+
+Running Tests
+=============
+
+The Python GObject Introspection test suite under tests/ is not installed
+by make install and is not required to build the library. To run it from
+a built tree on Linux:
+
+  xvfb-run -a env GI_TYPELIB_PATH="$PWD/src" LD_LIBRARY_PATH="$PWD/src/.libs" \
+    G_DEBUG=fatal-criticals python3 -m unittest discover -v tests/
+
+Test dependencies: Python 3, PyGObject (python3-gi), Pycairo
+(python3-cairo, python3-gi-cairo), GTK 3 / GdkPixbuf / Soup 3 typelibs,
+and xvfb on headless Linux.
+
+Optional: Hypothesis (python3-hypothesis on Debian/Ubuntu,
+mingw-w64-*-python-hypothesis on MSYS2) enables the property-based and
+stateful tests in tests/test_invariants.py. When absent outside CI, those
+tests are skipped automatically; set OSM_PROP_FUZZ=1 for unseeded fuzzing.
