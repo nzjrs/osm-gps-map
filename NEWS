@@ -6,6 +6,9 @@ Changes in master
   * Behavior change: horizontal wrap-around across the date line for map tiles, overlays, hit-testing, and zoom, keeping get_bbox() longitude bounds monotonic (Hubert Kowalski)
   * Speed up osm_gps_map_image_add() from O(n^2) to O(n) for thousands of markers, honor runtime z-order changes, and fix OsmGpsMapImage leaks (Hubert Kowalski)
   * Speed up track add, count, remove, and lookup from O(n^2) to O(n), 33x-86x faster on 20000 points, overlay and polygon removal and multi-layer redraws from O(n^2)/O(n^3) to O(n), 8x-14x faster, and offscreen marker and track redraws 21x-30x faster (Hubert Kowalski)
+  * Reject non-256x256 tiles on download and cache load and guard failed parent tile upscales (Hubert Kowalski)
+  * Zero-initialize GPS history user_data, fix duplicate-point track length, and preserve gps-track-width (now 0-100) across gps_clear() (Hubert Kowalski)
+  * Redraw attached tracks on point-inserted and normalize osm_gps_map_image_set_rotation() into [-180, 180] with property notify (Hubert Kowalski)
   * API note: osm_gps_map_track_insert_point() now takes a const OsmGpsMapPoint * (binary compatible with 1.2.x; SONAME stays libosmgpsmap-1.0.so.1) (Hubert Kowalski)
   * Packager note: raise the GLib minimum from 2.16 to 2.70 to match libsoup-3.0 (Hubert Kowalski)
 
