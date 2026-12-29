@@ -116,7 +116,8 @@ float osm_gps_map_image_get_rotation(OsmGpsMapImage* object);
  * @object: a #OsmGpsMapImage
  * @rot: image rotation in degrees
  *
- * Set image rotation
+ * Set image rotation. Finite angles are normalized modulo 360 degrees into
+ * [-180, 180] (for example, 270 reads back as -90).
  * Since: 1.1.0
  **/
 void osm_gps_map_image_set_rotation(OsmGpsMapImage* object, float rot);
