@@ -535,15 +535,25 @@ while GLib.MainContext.default().iteration(False):
 	def test_destroy_from_release_changed_handler(self):
 		self.button(True, 200, 150)
 		self.motion(300, 150)
-		self.osm.connect("changed", lambda *_: self.window.destroy())
+		destroyed = []
+		def on_changed(*_):
+			destroyed.append(True)
+			self.window.destroy()
+		self.osm.connect("changed", on_changed)
 		self.button(False, 300, 150)
 		self.flush_idle()
+		self.assertEqual(destroyed, [True])
 
 	def test_destroy_from_drag_changed_handler(self):
-		self.osm.connect("changed", lambda *_: self.window.destroy())
+		destroyed = []
+		def on_changed(*_):
+			destroyed.append(True)
+			self.window.destroy()
+		self.osm.connect("changed", on_changed)
 		self.button(True, 200, 150)
 		self.motion(360, 150)
 		self.flush_idle()
+		self.assertEqual(destroyed, [True])
 
 	def test_zoom_while_drag_offset_pending(self):
 		changes = []
@@ -1694,13 +1704,23 @@ class TestOsmGpsMap(unittest.TestCase):
 				window.destroy()
 
 	def test_map(self):
-		test_window = Gtk.Window()
-		test_window.set_title("OsmGpsMap")
-		test_window.connect("destroy", Gtk.main_quit)
-		test_window.show()
-		test_window.set_size_request(640, 480)
+		test_window = Gtk.OffscreenWindow()
+		self.addCleanup(test_window.destroy)
+		test_window.set_default_size(640, 480)
 		test_window.add(self.osm)
 		test_window.show_all()
+		self._pump(0.1)
+
+		min_z = self.osm.get_property("min-zoom")
+		max_z = self.osm.get_property("max-zoom")
+		self.osm.set_zoom(min_z - 5)
+		self.assertEqual(self.osm.get_property("zoom"), min_z)
+		self.osm.zoom_out()
+		self.assertEqual(self.osm.get_property("zoom"), min_z)
+		self.osm.set_zoom(max_z + 5)
+		self.assertEqual(self.osm.get_property("zoom"), max_z)
+		self.osm.zoom_in()
+		self.assertEqual(self.osm.get_property("zoom"), max_z)
 
 		self.osm.set_zoom(self.zoom)
 		self.assertEqual(self.osm.get_property('zoom'), self.zoom)
@@ -1710,35 +1730,188 @@ class TestOsmGpsMap(unittest.TestCase):
 		self.assertEqual(self.osm.get_property('zoom'), self.zoom)
 
 		self.osm.set_center_and_zoom(self.lat, self.lon, self.zoom)
-		self.assertEqual(self.osm.get_property("latitude"), self.lat)
-		self.assertEqual(self.osm.get_property("longitude"), self.lon)
+		self.assertAlmostEqual(self.osm.get_property("latitude"), self.lat, places=3)
+		self.assertAlmostEqual(self.osm.get_property("longitude"), self.lon, places=3)
+		cx, cy = self.osm.convert_geographic_to_screen(OsmGpsMap.MapPoint.new_degrees(self.lat, self.lon))
+		alloc = self.osm.get_allocation()
+		self.assertAlmostEqual(cx, alloc.width / 2, delta=2)
+		self.assertAlmostEqual(cy, alloc.height / 2, delta=2)
 
 		self.lat += 1
 		self.lon += 1
 		self.osm.set_center(self.lat, self.lon)
-		self.assertEqual(self.osm.get_property("latitude"), self.lat)
-		self.assertEqual(self.osm.get_property("longitude"), self.lon)
+		self.assertAlmostEqual(self.osm.get_property("latitude"), self.lat, places=3)
+		self.assertAlmostEqual(self.osm.get_property("longitude"), self.lon, places=3)
 
 		self.osm.set_property("map-source", OsmGpsMap.MapSource_t.OPENCYCLEMAP)
+		self.assertEqual(self.osm.get_property("map-source"), OsmGpsMap.MapSource_t.OPENCYCLEMAP)
+		self.assertEqual(self.osm.get_property("repo-uri"), "http://b.tile.opencyclemap.org/cycle/#Z/#X/#Y.png")
+		self.assertEqual(self.osm.get_property("max-zoom"), 18)
 		self.osm.set_property("map-source", OsmGpsMap.MapSource_t.OPENSTREETMAP)
+		self.assertEqual(self.osm.get_property("map-source"), OsmGpsMap.MapSource_t.OPENSTREETMAP)
+		self.assertEqual(self.osm.get_property("repo-uri"), "https://tile.openstreetmap.org/#Z/#X/#Y.png")
+		self.assertEqual(self.osm.get_property("max-zoom"), 19)
 
 		self.osm.set_property("auto-center", False)
+		self.assertFalse(self.osm.get_property("auto-center"))
+		self.osm.gps_add(0.0, 0.0, heading=OsmGpsMap.MAP_INVALID)
+		self.assertAlmostEqual(self.osm.get_property("latitude"), self.lat, places=2)
+		self.assertAlmostEqual(self.osm.get_property("longitude"), self.lon, places=2)
+
 		self.osm.set_property("auto-center", True)
+		self.assertTrue(self.osm.get_property("auto-center"))
+		self.osm.gps_add(10.0, 20.0, heading=OsmGpsMap.MAP_INVALID)
+		self.assertAlmostEqual(self.osm.get_property("latitude"), 10.0, delta=0.1)
+		self.assertAlmostEqual(self.osm.get_property("longitude"), 20.0, delta=0.1)
 
 		self.osm.set_property("user-agent", "test/0.2")
 		self.assertEqual(self.osm.get_property("user-agent"), "test/0.2")
 		self.osm.set_property("user-agent", None)
-		self.assertEqual(self.osm.get_property("user-agent"), None)
+		self.assertIsNone(self.osm.get_property("user-agent"))
 
-		self.osm.gps_add(self.lat, self.lon, heading=OsmGpsMap.MAP_INVALID);
 		track = self.osm.gps_get_track()
-		self.assertEqual(type(track), OsmGpsMap.MapTrack)
+		self.assertEqual(track.n_points(), 2)
+		glat, glon = track.get_point(1).get_degrees()
+		self.assertAlmostEqual(glat, 10.0, places=3)
+		self.assertAlmostEqual(glon, 20.0, places=3)
 		self.osm.gps_clear()
+		self.assertEqual(self.osm.gps_get_track().n_points(), 0)
 
 	def test_layer(self):
-		osd = OsmGpsMap.MapOsd(show_zoom=True, show_coordinates=False, show_scale=False, show_dpad=True, show_gps_in_dpad=True)
-		self.osm.layer_add(osd)
-		self.osm.layer_remove(osd)
+		osm = OsmGpsMap.Map(map_source=OsmGpsMap.MapSource_t.NULL,
+				    repo_uri="none://", tile_cache="none://",
+				    auto_download=False)
+		window = Gtk.OffscreenWindow()
+		self.addCleanup(window.destroy)
+		window.set_default_size(400, 300)
+		window.add(osm)
+		osm.set_center_and_zoom(50.0, 13.0, 5)
+		window.show_all()
+
+		def region_has_non_grey(pixbuf, x0, y0, x1, y1):
+			for y in range(y0, y1):
+				for x in range(x0, x1):
+					if any(abs(c - 0xcc) > 8 for c in self._pixel(pixbuf, x, y)):
+						return True
+			return False
+
+		def region_has_dark(pixbuf, x0, y0, x1, y1):
+			for y in range(y0, y1):
+				for x in range(x0, x1):
+					if all(c < 60 for c in self._pixel(pixbuf, x, y)):
+						return True
+			return False
+
+		def region_bytes(pixbuf, x0, y0, x1, y1):
+			raw = pixbuf.get_pixels()
+			stride = pixbuf.get_rowstride()
+			ch = pixbuf.get_n_channels()
+			return b"".join(raw[y * stride + x0 * ch:y * stride + x1 * ch] for y in range(y0, y1))
+
+		def click_osd(x, y):
+			ev = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
+			ev.button.button = 1
+			ev.button.x = float(x)
+			ev.button.y = float(y)
+			ev.button.window = osm.get_window()
+			osm.emit("button-press-event", ev)
+			while Gtk.events_pending():
+				Gtk.main_iteration_do(False)
+
+		def capture_osd(redraw=True):
+			drawn = [False]
+			hid = osm.connect_after("draw", lambda *_a: drawn.__setitem__(0, True))
+			try:
+				if redraw:
+					osm.map_redraw()
+				osm.queue_draw()
+				ctx = GLib.MainContext.default()
+				deadline = GLib.get_monotonic_time() + 1000000
+				while not drawn[0] and GLib.get_monotonic_time() < deadline:
+					if ctx.pending():
+						ctx.iteration(False)
+					else:
+						GLib.usleep(1000)
+				self.assertTrue(drawn[0], "offscreen draw did not complete")
+				while ctx.pending():
+					ctx.iteration(False)
+				return window.get_pixbuf()
+			finally:
+				osm.disconnect(hid)
+
+		base_pb = capture_osd()
+		self.assertIsNotNone(base_pb)
+		self.assertFalse(region_has_non_grey(base_pb, 10, 10, 130, 110))
+
+		gtk_warnings = []
+		warn_hid = GLib.log_set_handler(
+			"Gtk", GLib.LogLevelFlags.LEVEL_WARNING,
+			lambda _d, _l, msg, _u: gtk_warnings.append(msg), None)
+		self.addCleanup(GLib.log_remove_handler, "Gtk", warn_hid)
+
+		osd = OsmGpsMap.MapOsd(osd_x=10, osd_y=10, dpad_radius=30,
+				       show_zoom=True, show_coordinates=True,
+				       show_scale=True, show_crosshair=True,
+				       show_dpad=True, show_gps_in_dpad=True,
+				       show_copyright=True)
+		osm.layer_add(osd)
+		drawn_pb = capture_osd()
+		self.assertEqual(gtk_warnings, [], f"unexpected Gtk warnings: {gtk_warnings}")
+		self.assertTrue(region_has_non_grey(drawn_pb, 10, 10, 130, 110), "OSD controls did not render onto map")
+		self.assertTrue(region_has_non_grey(drawn_pb, 10, 250, 140, 295), "OSD scale did not render")
+		self.assertFalse(region_has_dark(drawn_pb, 140, 275, 260, 295), "NULL source should have no copyright text")
+
+		# Switching map-source re-renders copyright surface cleanly (cairo_surface_destroy, not g_free);
+		# check dark text pixels since non-NULL missing-tile background is white (0xff), not grey.
+		osm.set_property("map-source", OsmGpsMap.MapSource_t.OPENSTREETMAP)
+		osm_pb = capture_osd()
+		self.assertEqual(gtk_warnings, [])
+		self.assertTrue(region_has_dark(osm_pb, 140, 275, 260, 295), "OSD copyright text did not render for OSM")
+		osm.set_property("map-source", OsmGpsMap.MapSource_t.OPENCYCLEMAP)
+		cycle_pb = capture_osd()
+		self.assertEqual(gtk_warnings, [])
+		self.assertTrue(region_has_dark(cycle_pb, 140, 275, 260, 295), "OSD copyright text did not render for OpenCycleMap")
+		self.assertNotEqual(
+			region_bytes(osm_pb, 140, 275, 260, 295),
+			region_bytes(cycle_pb, 140, 275, 260, 295),
+			"OSD copyright did not update when switching map-source",
+		)
+		osm.set_property("map-source", OsmGpsMap.MapSource_t.NULL)
+		null_pb = capture_osd()
+		self.assertEqual(gtk_warnings, [])
+		self.assertFalse(region_has_dark(null_pb, 140, 275, 260, 295), "OSD copyright remained on NULL source")
+
+		# Toggling show-copyright from False -> True before render must not pass NULL surface to Cairo
+		osd_late = OsmGpsMap.MapOsd(show_scale=False, show_coordinates=False,
+					    show_dpad=False, show_zoom=False,
+					    show_crosshair=False, show_copyright=False)
+		osm.layer_add(osd_late)
+		capture_osd()
+		osd_late.set_property("show-copyright", True)
+		capture_osd(redraw=False)
+		self.assertEqual(gtk_warnings, [])
+		self.assertTrue(osm.layer_remove(osd_late))
+
+		# Click D-pad right (x=55, y=40) and down (x=40, y=55): scrolls +5px each
+		mx0, my0 = osm.get_property("map-x"), osm.get_property("map-y")
+		click_osd(55, 40)
+		self.assertEqual(osm.get_property("map-x"), mx0 + 5)
+		click_osd(40, 55)
+		self.assertEqual(osm.get_property("map-y"), my0 + 5)
+
+		# Click zoom-out (-) at (25, 92) and zoom-in (+) at (55, 92)
+		click_osd(25, 92)
+		self.assertEqual(osm.get_property("zoom"), 4)
+		click_osd(55, 92)
+		self.assertEqual(osm.get_property("zoom"), 5)
+
+		# Removing OSD clears its controls and disables its click handler
+		self.assertTrue(osm.layer_remove(osd))
+		self.assertFalse(osm.layer_remove(osd))
+		click_osd(55, 92)
+		self.assertEqual(osm.get_property("zoom"), 5)
+		cleared_pb = capture_osd()
+		self.assertFalse(region_has_non_grey(cleared_pb, 10, 10, 130, 110), "OSD controls remained visible after layer_remove")
 
 	def test_custom_layer_draw(self):
 		# MapLayer.do_draw gets the widget cairo_t; convert lat/lon in pixels.
@@ -2001,37 +2174,6 @@ class TestOsmGpsMap(unittest.TestCase):
 				lambda: new_paths <= set(requested[base:])))
 			self.assertTrue(changes)
 
-	def test_image(self):
-		size = 16
-		drawable = cairo.ImageSurface(cairo.FORMAT_RGB24, size, size)
-		ctx = cairo.Context(drawable)
-		# transparent background
-		ctx.set_source_rgba(1, 1, 1, 1)
-		ctx.rectangle(0, 0, size, size)
-		ctx.fill()
-		ctx.stroke()
-		# red arc
-		ctx.set_source_rgb(1, 0, 0)
-		ctx.arc(size/2, size/2, size/2-1, 0, 3.14*2)
-		ctx.fill()
-		ctx.stroke()
-
-		# convert the cairo context to a GdkPixbuf
-		buffer = io.BytesIO()
-		drawable.write_to_png(buffer)
-		loader = GdkPixbuf.PixbufLoader.new_with_type('png')
-		loader.write(buffer.getvalue())
-		buffer.close()
-		loader.close()
-		pixbuf = loader.get_pixbuf()
-		image = pixbuf.add_alpha(True , 255, 255, 255)
-
-		for x in range(0, 5):
-			pointer = self.osm.image_add(self.lat+x, self.lon+x, image)
-
-		self.osm.image_remove(pointer)
-		self.osm.image_remove_all()
-
 	def test_image_formats_render(self):
 		# Issue #14: verify real on-disk images (PNG, JPEG, ICO, BMP) load,
 		# render over map tiles with proper alpha compositing, and clear on remove.
@@ -2160,19 +2302,35 @@ class TestOsmGpsMap(unittest.TestCase):
 		track.remove_point(3)
 		self.assertEqual(track.n_points(), 4)
 
-		self.assertEqual(type(track.get_point(3)), OsmGpsMap.MapPoint)
-
+		expected = [(self.lat + i, self.lon + i) for i in (0, 1, 2, 4)]
 		returned_points = track.get_points()
 		self.assertEqual(len(returned_points), 4)
+		for idx, (exp_lat, exp_lon) in enumerate(expected):
+			got_lat, got_lon = track.get_point(idx).get_degrees()
+			self.assertAlmostEqual(got_lat, exp_lat, places=3)
+			self.assertAlmostEqual(got_lon, exp_lon, places=3)
+			ret_lat, ret_lon = returned_points[idx].get_degrees()
+			self.assertAlmostEqual(ret_lat, exp_lat, places=3)
+			self.assertAlmostEqual(ret_lon, exp_lon, places=3)
 
-		self.osm.track_remove(track)
+		self.assertTrue(self.osm.track_remove(track))
+		self.assertFalse(self.osm.track_remove(track))
 
 	def test_insert_point(self):
-		# Issue #45: check insert_point does not double-free.
+		# Issue #45: insert_point copies caller's point and preserves order without double-free.
 		track = OsmGpsMap.MapTrack()
-		point = OsmGpsMap.MapPoint.new_degrees(self.lat, self.lon)
-		track.insert_point(point, 0)
+		p0 = OsmGpsMap.MapPoint.new_degrees(self.lat, self.lon)
+		p1 = OsmGpsMap.MapPoint.new_degrees(self.lat + 1.0, self.lon + 2.0)
+		track.insert_point(p0, 0)
+		track.insert_point(p1, 0)
+		self.assertEqual(track.n_points(), 2)
+		self.assertAlmostEqual(track.get_point(0).get_degrees()[0], self.lat + 1.0, places=3)
+		self.assertAlmostEqual(track.get_point(1).get_degrees()[0], self.lat, places=3)
+		track.remove_point(1)
 		self.assertEqual(track.n_points(), 1)
+		# Caller's boxed point must remain valid and unmodified after track removal.
+		self.assertAlmostEqual(p0.get_degrees()[0], self.lat, places=3)
+		self.assertAlmostEqual(p0.get_degrees()[1], self.lon, places=3)
 
 	def test_pending_tile_download_survives_map_teardown(self):
 		server = Soup.Server()
@@ -2213,18 +2371,75 @@ class TestOsmGpsMap(unittest.TestCase):
 		self.assertEqual(criticals, [])
 
 	def test_convert_screen_to_geographic(self):
-		# GI returns the MapPoint; do not pass one in.
-		pt = self.osm.convert_screen_to_geographic(0, 0)
-		self.assertEqual(type(pt), OsmGpsMap.MapPoint)
-		lat, lon = pt.get_degrees()
-		self.assertTrue(-90.0 <= lat <= 90.0)
-		self.assertTrue(-180.0 <= lon <= 180.0)
+		import math
+		osm = OsmGpsMap.Map(map_source=OsmGpsMap.MapSource_t.NULL,
+				    repo_uri="none://", tile_cache="none://",
+				    auto_download=False)
+		window = Gtk.OffscreenWindow()
+		self.addCleanup(window.destroy)
+		window.set_default_size(400, 300)
+		window.add(osm)
+		osm.set_center_and_zoom(45.0, 15.0, 5)
+		window.show_all()
+		self._pump(0.1)
+
+		world = float(256 << 5)
+		cx_world = world * (15.0 + 180.0) / 360.0
+		cy_world = world * (1.0 - math.log(math.tan(math.pi / 4.0 + math.radians(45.0) / 2.0)) / math.pi) / 2.0
+
+		for sx, sy in ((200, 150), (50, 40), (350, 260)):
+			pt = osm.convert_screen_to_geographic(sx, sy)
+			self.assertEqual(type(pt), OsmGpsMap.MapPoint)
+			lat, lon = pt.get_degrees()
+			wx = cx_world + (sx - 200)
+			wy = cy_world + (sy - 150)
+			exp_lon = (wx / world) * 360.0 - 180.0
+			exp_lat = math.degrees(2.0 * math.atan(math.exp(math.pi * (1.0 - 2.0 * wy / world))) - math.pi / 2.0)
+			self.assertAlmostEqual(lat, exp_lat, delta=0.1)
+			self.assertAlmostEqual(lon, exp_lon, delta=0.1)
+
+		# Independent Web Mercator ground resolution oracle: cos(lat) * 2*pi*R_eq / (256 * 2^z).
+		exp_scale = math.cos(math.radians(45.0)) * 2.0 * math.pi * 6378137.0 / world
+		self.assertAlmostEqual(osm.get_scale(), exp_scale, delta=exp_scale * 0.005)
 
 	def test_zoom_fit_bbox_point(self):
-		# Degenerate bbox (one geotag). Must not crash; zoom clamps to max.
-		self.osm.zoom_fit_bbox(self.lat, self.lat, self.lon, self.lon)
-		self.assertEqual(self.osm.get_property('zoom'),
-				 self.osm.get_property('max-zoom'))
+		osm = OsmGpsMap.Map(map_source=OsmGpsMap.MapSource_t.NULL,
+				    repo_uri="none://", tile_cache="none://",
+				    auto_download=False)
+		window = Gtk.OffscreenWindow()
+		self.addCleanup(window.destroy)
+		window.set_default_size(400, 300)
+		window.add(osm)
+		window.show_all()
+		self._pump(0.1)
+
+		# Degenerate bbox (one geotag): clamps to max-zoom and centers on point.
+		osm.zoom_fit_bbox(self.lat, self.lat, self.lon, self.lon)
+		self.assertEqual(osm.get_property("zoom"), osm.get_property("max-zoom"))
+		self.assertAlmostEqual(osm.get_property("latitude"), self.lat, delta=0.05)
+		self.assertAlmostEqual(osm.get_property("longitude"), self.lon, delta=0.05)
+
+		# Non-degenerate bboxes: both lon-limited (wide) and lat-limited (tall) must fit
+		# tightly so both corners are visible and zooming in +1 exceeds the viewport.
+		for lat1, lat2, lon1, lon2 in (
+			(10.0, 11.0, -40.0, 40.0),
+			(-35.0, 35.0, 10.0, 11.0),
+		):
+			with self.subTest(bbox=(lat1, lat2, lon1, lon2)):
+				osm.zoom_fit_bbox(lat1, lat2, lon1, lon2)
+				self._pump(0.05)
+				z = osm.get_property("zoom")
+				self.assertLess(z, osm.get_property("max-zoom"))
+				self.assertAlmostEqual(osm.get_property("latitude"), (lat1 + lat2) / 2.0, delta=0.5)
+				self.assertAlmostEqual(osm.get_property("longitude"), (lon1 + lon2) / 2.0, delta=0.5)
+				x1, y1 = osm.convert_geographic_to_screen(OsmGpsMap.MapPoint.new_degrees(lat1, lon1))
+				x2, y2 = osm.convert_geographic_to_screen(OsmGpsMap.MapPoint.new_degrees(lat2, lon2))
+				self.assertTrue(0 <= x1 <= 400 and 0 <= x2 <= 400, (x1, x2))
+				self.assertTrue(0 <= y1 <= 300 and 0 <= y2 <= 300, (y1, y2))
+				osm.set_zoom(z + 1)
+				nx1, ny1 = osm.convert_geographic_to_screen(OsmGpsMap.MapPoint.new_degrees(lat1, lon1))
+				nx2, ny2 = osm.convert_geographic_to_screen(OsmGpsMap.MapPoint.new_degrees(lat2, lon2))
+				self.assertTrue(abs(nx2 - nx1) > 400 or abs(ny2 - ny1) > 300)
 
 	def test_negative_map_origin_tiles_align_with_overlay(self):
 		# Issue #119: C / truncates toward 0. Negative map-x/map-y must floor so
@@ -3266,10 +3481,45 @@ class TestOsmGpsMap(unittest.TestCase):
 					self.assertEqual(second.calls, second_before + 1)
 
 	def test_polygon_default_and_new_own_single_track(self):
-		for poly in (OsmGpsMap.MapPolygon(), OsmGpsMap.MapPolygon.new()):
-			track = poly.get_track()
-			self.assertIsNotNone(track)
-			self.assertEqual(track.n_points(), 0)
+		import ctypes
+		import gc
+		import shutil
+		libname = (shutil.which("libgobject-2.0-0.dll") or "libgobject-2.0-0.dll") if os.name == "nt" else "libgobject-2.0.so.0"
+		gobj = ctypes.CDLL(libname)
+		gobj.g_object_set.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
+		gobj.g_object_ref.argtypes = [ctypes.c_void_p]
+		gobj.g_object_ref.restype = ctypes.c_void_p
+
+		for ctor in (OsmGpsMap.MapPolygon, OsmGpsMap.MapPolygon.new):
+			with self.subTest(ctor=ctor.__name__):
+				poly = ctor()
+				track = poly.get_track()
+				self.assertIsNotNone(track)
+				self.assertEqual(track.n_points(), 0)
+				self.assertEqual(track.__grefcount__, 2)
+				finalized = []
+				track.weak_ref(lambda: finalized.append("dispose"))
+				del track
+				poly.run_dispose()
+				del poly
+				gc.collect()
+				self.assertEqual(finalized, ["dispose"])
+
+				# Swapping the track property must release the previous track immediately.
+				poly2 = ctor()
+				old_t = poly2.get_track()
+				swapped = []
+				old_t.weak_ref(lambda: swapped.append("swapped"))
+				del old_t
+				new_t = OsmGpsMap.MapTrack()
+				gobj.g_object_ref(hash(new_t))
+				gobj.g_object_set(hash(poly2), b"track", hash(new_t), None)
+				gc.collect()
+				self.assertEqual(swapped, ["swapped"])
+				self.assertIs(poly2.get_track(), new_t)
+				poly2.run_dispose()
+				del poly2, new_t
+				gc.collect()
 
 	def test_remove_point_during_drag_cancels_point_drag(self):
 		osm = OsmGpsMap.Map(repo_uri="none://", tile_cache="none://",

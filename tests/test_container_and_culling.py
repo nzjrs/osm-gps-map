@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import ctypes
+import gc
 import hashlib
 import os
 import shutil
@@ -520,24 +521,34 @@ class TestContainersAndCulling(unittest.TestCase):
 			_flush()
 			self.assertGreater(counter.render_calls, before)
 
-			# Active drag on editable polygon point + frozen track swap dropping old track must not UAF
+			# Active drag on editable polygon point + frozen track swap dropping old track must free old track and cancel drag without UAF
 			poly_drag = OsmGpsMap.MapPolygon()
 			poly_drag.set_property("editable", True)
-			poly_drag.get_track().add_point(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+			old_gone = []
+			old_drag_track = poly_drag.get_track()
+			old_drag_track.add_point(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
+			old_drag_track.weak_ref(lambda: old_gone.append(True))
+			del old_drag_track
 			osm.polygon_add(poly_drag)
 			_capture_pixbuf(osm, win)
 			sx, sy = osm.convert_geographic_to_screen(OsmGpsMap.MapPoint.new_degrees(0.0, 0.0))
 			press = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
 			press.button = 1
 			press.x, press.y = float(sx), float(sy)
+			press.window = osm.get_window()
 			osm.emit("button-press-event", press)
 			poly_drag.freeze_notify()
-			_g_object_set_pointer(poly_drag, "track", OsmGpsMap.MapTrack())
+			new_drag_track = OsmGpsMap.MapTrack()
+			_g_object_set_pointer(poly_drag, "track", new_drag_track)
+			gc.collect()
+			self.assertEqual(old_gone, [True])
 			motion = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
 			motion.state = Gdk.ModifierType.BUTTON1_MASK
 			motion.x, motion.y = float(sx + 10), float(sy + 10)
+			motion.window = osm.get_window()
 			osm.emit("motion-notify-event", motion)
 			poly_drag.thaw_notify()
+			self.assertEqual(new_drag_track.n_points(), 0)
 
 			# Frozen A -> B -> A track swap must keep A's point-removed handler connected during drag
 			poly_aba = OsmGpsMap.MapPolygon()

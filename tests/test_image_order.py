@@ -163,6 +163,10 @@ class TestImageOrderAndLifecycle(unittest.TestCase):
 		im1 = self.osm.image_add(0.0, 0.0, self.red)
 		im2 = self.osm.image_add(0.0, 0.0, self.green)
 		self._flush()
+		before_attached = layer.renders
+		im1.set_property("z-order", 1)
+		self._flush()
+		self.assertGreater(layer.renders, before_attached)
 		self.assertTrue(self.osm.image_remove(im1))
 		self.osm.image_remove_all()
 		self._flush()

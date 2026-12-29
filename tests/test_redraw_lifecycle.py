@@ -87,8 +87,8 @@ else:
 	deadline = GLib.get_monotonic_time() + 1000000
 	while not layer.fired and GLib.get_monotonic_time() < deadline:
 		GLib.MainContext.default().iteration(False)
-	if not layer.fired:
-		raise SystemExit("idle busy callback did not run")
+if not layer.fired:
+	raise SystemExit("dispose callback did not run for mode=" + MODE)
 del osm
 del window
 del layer
@@ -359,9 +359,15 @@ while not done and GLib.get_monotonic_time() < deadline:
 	GLib.MainContext.default().iteration(False)
 if not done:
 	raise SystemExit("initial events did not drain")
-osm.connect("notify::tiles-queued", lambda *_args: osm.run_dispose())
+fired = []
+def _on_queued(*_args):
+	fired.append(True)
+	osm.run_dispose()
+osm.connect("notify::tiles-queued", _on_queued)
 osm.set_property("auto-download", True)
 osm.map_redraw()
+if not fired:
+	raise SystemExit("notify::tiles-queued did not fire during redraw")
 window.destroy()
 """
 		env = os.environ.copy()

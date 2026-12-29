@@ -354,16 +354,16 @@ class TestWorldWrap(unittest.TestCase):
 		lon_after = osm.get_property("longitude")
 		self.assertGreater(abs(lon_after), 170.0)
 
-		# Scroll east past +180 and west past -180: longitude stays normalized in [-180, 180].
+		# Scroll east past +180 and west past -180: crosses hemispheres and stays normalized in [-180, 180].
 		osm.scroll(600, 0)
 		self._flush()
 		lon_east = osm.get_property("longitude")
-		self.assertTrue(-180.0 <= lon_east <= 180.0)
+		self.assertTrue(-180.0 <= lon_east < 0.0, f"expected western hemisphere after east pan, got {lon_east}")
 
 		osm.scroll(-1200, 0)
 		self._flush()
 		lon_west = osm.get_property("longitude")
-		self.assertTrue(-180.0 <= lon_west <= 180.0)
+		self.assertTrue(0.0 < lon_west <= 180.0, f"expected eastern hemisphere after west pan, got {lon_west}")
 
 		# Auto-center with GPS fix near viewport center on a panned world copy must not snap.
 		osm_gps = OsmGpsMap.Map(

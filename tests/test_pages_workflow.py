@@ -7,7 +7,9 @@ DISPATCH = ROOT / ".github" / "workflows" / "pages-dispatch.yml"
 
 
 def read_workflow(path):
-    return path.read_text(encoding="utf-8")
+    # Strip YAML full-line comments so commented-out directives cannot pass checks.
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
 
 
 def top_level_block(text, name):
@@ -84,7 +86,8 @@ class TestPagesWorkflows(unittest.TestCase):
         self.assertIn("pages: write", permissions)
         self.assertIn("id-token: write", permissions)
         self.assertNotIn("actions: write", permissions)
-        self.assertIn("if: github.ref_type == 'branch'", job_block(text, "build"))
+        build = job_block(text, "build")
+        self.assertIn("if: github.ref_type == 'branch'", build)
         self.assertIn("if: github.ref_type == 'branch'", job_block(text, "deploy"))
         self.assertNotIn("fetch-depth", text)
         self.assertNotIn("ref:", text)
@@ -92,11 +95,11 @@ class TestPagesWorkflows(unittest.TestCase):
         self.assertNotIn("steps.docs.outputs.tag", text)
         self.assertNotIn("git tag", text)
         self.assertNotIn("DOCS_DIR", text)
-        self.assertIn("./autogen.sh --prefix=/usr --enable-gtk-doc", text)
-        self.assertIn("cp -a docs/reference/html website/_site/docs/reference/", text)
-        self.assertIn("python3 scripts/releases-data.py", text)
-        self.assertIn("--out website/_data/releases.json", text)
-        self.assertIn("bundle exec jekyll build", text)
+        self.assertIn("./autogen.sh --prefix=/usr --enable-gtk-doc", build)
+        self.assertIn("cp -a docs/reference/html website/_site/docs/reference/", build)
+        self.assertIn("python3 scripts/releases-data.py", build)
+        self.assertIn("--out website/_data/releases.json", build)
+        self.assertIn("bundle exec jekyll build", build)
 
 
 if __name__ == "__main__":
