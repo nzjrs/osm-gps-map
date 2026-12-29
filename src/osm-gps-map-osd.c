@@ -291,8 +291,8 @@ osm_gps_map_osd_constructor (GType gtype, guint n_properties, GObjectConstructPa
     priv->controls->gps_enabled = -1;
 
     priv->copyright = g_new0(OsdCopyright_t, 1);
-    priv->copyright->surface = FALSE;
-    priv->copyright->map_source = FALSE;
+    priv->copyright->surface = NULL;
+    priv->copyright->map_source = -1;
 
     return object;
 }
@@ -937,6 +937,7 @@ controls_render(OsmGpsMapOsd *self, OsmGpsMap *map)
         y += priv->zoom_h;
     }
 
+    cairo_destroy(cr);
 }
 
 static void
@@ -974,7 +975,7 @@ copyright_render(OsmGpsMapOsd *self, OsmGpsMap *map)
     copyright->map_source = map_source;
 
     if(copyright->surface)
-        g_free(copyright->surface);
+        cairo_surface_destroy(copyright->surface);
     copyright->surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, OSD_COPYRIGHT_W, OSD_COPYRIGHT_H);
 
     /* first fill with transparency */
@@ -1004,6 +1005,9 @@ copyright_draw(OsmGpsMapOsd *self, GtkAllocation *allocation, cairo_t *cr)
     OsmGpsMapOsdPrivate *priv = self->priv;
     OsdCopyright_t *copyright = self->priv->copyright;
     gint x,y;
+
+    if (!copyright->surface)
+        return;
 
     x = -priv->osd_x;
     y = -priv->osd_y;

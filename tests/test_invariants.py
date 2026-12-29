@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import ctypes
+from fractions import Fraction
 import math
 import os
 import shutil
@@ -43,12 +44,86 @@ except ModuleNotFoundError as exc:
 	RuleBasedStateMachine = object
 
 _PROP_SETTINGS = settings(database=None, deadline=None, derandomize=(os.environ.get("OSM_PROP_FUZZ") != "1"), suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture])
-_LATS = st.floats(-90.0, 90.0, allow_nan=False, allow_infinity=False)
-_LONS = st.floats(-180.0, 180.0, allow_nan=False, allow_infinity=False)
+_LATS = st.one_of(
+	st.sampled_from([-90.0, -85.0511, -45.0, -0.01, 0.0, 0.01, 45.0, 85.0511, 90.0]),
+	st.floats(-90.0, 90.0, allow_nan=False, allow_infinity=False),
+)
+_LONS = st.one_of(
+	st.sampled_from([-180.0, -179.99, -90.0, -0.01, 0.0, 0.01, 90.0, 179.99, 180.0]),
+	st.floats(-180.0, 180.0, allow_nan=False, allow_infinity=False),
+)
+_ROTATIONS = st.one_of(
+	st.sampled_from([
+		-720.0, -540.0, -360.0, -270.0, -180.0, -180.0001, -179.9999, -90.0, -0.0,
+		0.0, 90.0, 179.9999, 180.0, 180.0001, 270.0, 360.0, 540.0, 720.0,
+		struct.unpack("f", struct.pack("I", 0x7f7fffff))[0],
+		-struct.unpack("f", struct.pack("I", 0x7f7fffff))[0],
+	]),
+	st.floats(-3600.0, 3600.0, allow_nan=False, allow_infinity=False, width=32),
+	st.floats(allow_nan=False, allow_infinity=False, width=32),
+)
 _WIDTHS = st.floats(0.0, 100.0, allow_nan=False, allow_infinity=False, width=32)
 _TEXT_NO_NUL = st.text(alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="\x00"), max_size=36)
-_F32_ANY = st.floats(allow_nan=True, allow_infinity=True, width=32)
+_F32_NONFINITE = st.sampled_from([float("nan"), float("inf"), float("-inf")])
 _IDX = st.integers(0, 64)
+_VALID_PROXY_URIS = st.builds(
+	lambda scheme, auth, host, port: f"{scheme}://{auth}{host}:{port}",
+	st.sampled_from(["http", "https", "socks5"]),
+	st.sampled_from(["", "user:pass@", "alice@"]),
+	st.sampled_from(["127.0.0.1", "proxy.example.org", "[::1]"]),
+	st.integers(1, 65535),
+)
+_INVALID_PROXY_URIS = st.sampled_from([
+	"127.0.0.1:8080",
+	"not a uri",
+	"http://user:TOPSECRET99@[::1",
+	"http://user:TOPSECRET99@proxy.example.org:badport",
+	"123://user:TOPSECRET99@proxy.example.org:8080",
+	"   ",
+	"://missing-scheme",
+])
+
+
+def _sphere_chord_oracle(pts):
+	"""Independent 3D unit-sphere great-circle distance oracle (cross/dot product)."""
+	earth_r = 6371109.0
+	total = 0.0
+	prev = None
+	for pt in pts:
+		rlat, rlon = pt.get_radians()
+		cl = math.cos(rlat)
+		vec = (cl * math.cos(rlon), cl * math.sin(rlon), math.sin(rlat))
+		if prev is not None:
+			dot = max(-1.0, min(1.0, prev[0] * vec[0] + prev[1] * vec[1] + prev[2] * vec[2]))
+			cx = prev[1] * vec[2] - prev[2] * vec[1]
+			cy = prev[2] * vec[0] - prev[0] * vec[2]
+			cz = prev[0] * vec[1] - prev[1] * vec[0]
+			total += earth_r * math.atan2(math.sqrt(cx * cx + cy * cy + cz * cz), dot)
+		prev = vec
+	return total
+
+
+def _mercator_world_xy_rad(rlat, rlon, zoom):
+	"""Independent float64 Web Mercator world pixel coordinates from radians."""
+	world = float(256 << zoom)
+	wx = world * (rlon + math.pi) / (2.0 * math.pi)
+	max_rlat = math.radians(85.05112878)
+	clamped = max(-max_rlat, min(max_rlat, rlat))
+	wy = world * (1.0 - math.log(math.tan(math.pi / 4.0 + clamped / 2.0)) / math.pi) / 2.0
+	return wx, wy
+
+
+def _mercator_world_xy(lat_deg, lon_deg, zoom):
+	"""Independent float64 Web Mercator world pixel coordinates from degrees."""
+	return _mercator_world_xy_rad(math.radians(lat_deg), math.radians(lon_deg), zoom)
+
+
+def _mercator_inv_lat_lon(wx, wy, zoom):
+	"""Independent float64 inverse Web Mercator projection."""
+	world = float(256 << zoom)
+	lon = ((wx % world) / world) * 360.0 - 180.0
+	lat = math.degrees(2.0 * math.atan(math.exp(math.pi * (1.0 - 2.0 * wy / world))) - math.pi / 2.0)
+	return lat, lon
 
 
 def _g_object_set_pointer(obj, prop_name, target):
@@ -652,7 +727,7 @@ class TestInvariants(unittest.TestCase):
 		_flush()
 		self.assertEqual(fired3, [14.0])
 
-	@settings(_PROP_SETTINGS, max_examples=50)
+	@settings(_PROP_SETTINGS, max_examples=60)
 	@given(st.lists(st.tuples(_LATS, _LONS), max_size=10), _LATS, _LONS)
 	def test_prop_track_length_axioms(self, coords, lat, lon):
 		def _len(pts):
@@ -668,6 +743,10 @@ class TestInvariants(unittest.TestCase):
 		pts = [OsmGpsMap.MapPoint.new_degrees(a, b) for a, b in coords]
 		d_fwd = _len(pts)
 		self.assertTrue(math.isfinite(d_fwd) and d_fwd >= 0.0)
+		# Independent 3D unit-sphere cross/dot product oracle catches wrong metrics
+		# (e.g., scaled chord distance or missing cos(lat) factor).
+		oracle = _sphere_chord_oracle(pts)
+		self.assertLessEqual(abs(d_fwd - oracle), max(1e-2, 1e-6 * oracle))
 		tol = max(1e-4, 1e-7 * d_fwd)
 		self.assertLessEqual(abs(d_fwd - _len(pts[::-1])), tol)
 		if pts:
@@ -676,8 +755,8 @@ class TestInvariants(unittest.TestCase):
 		if len(pts) >= 3:
 			self.assertLessEqual(_len([pts[0], pts[-1]]), d_fwd + max(1.0, 1e-6 * d_fwd))
 
-	@settings(_PROP_SETTINGS, max_examples=60)
-	@given(st.floats(allow_nan=False, allow_infinity=False, width=32))
+	@settings(_PROP_SETTINGS, max_examples=80)
+	@given(_ROTATIONS)
 	def test_prop_image_rotation_normalization(self, raw):
 		im, events = OsmGpsMap.MapImage(), []
 		im.connect("notify::rotation", lambda *_: events.append(im.props.rotation))
@@ -687,30 +766,95 @@ class TestInvariants(unittest.TestCase):
 		if rot == 0.0:
 			self.assertGreater(math.copysign(1.0, rot), 0.0)
 		self.assertEqual((im.props.rotation, events), (rot, [rot]))
-		exp = math.fmod(raw, 360.0)
-		if exp > 180.0:
-			exp -= 360.0
-		elif exp < -180.0:
-			exp += 360.0
+
+		# Independent exact rational oracle: every binary32 float is an exact Fraction,
+		# and normalizing modulo 360 must satisfy (raw - rot) == 360 * k for integer k.
+		f_raw = Fraction(raw)
+		q = f_raw / 360
+		k_trunc = q.numerator // q.denominator if q >= 0 else -((-q.numerator) // q.denominator)
+		rem = f_raw - 360 * k_trunc
+		if rem > 180:
+			rem -= 360
+		elif rem < -180:
+			rem += 360
+		exp = struct.unpack("f", struct.pack("f", float(rem)))[0]
 		if exp == 0.0:
 			exp = 0.0
-		exp = struct.unpack("f", struct.pack("f", exp))[0]
 		self.assertEqual(rot, exp)
+		if float(rem) == exp:
+			self.assertEqual((f_raw - Fraction(rot)) % 360, 0)
 
-	@settings(_PROP_SETTINGS, max_examples=35)
-	@given(_LATS, _LONS, _LATS, _LONS, st.integers(0, 22), st.integers(-5000, 5000), st.integers(0, 319), st.integers(0, 219), st.integers(0, 10))
+		# Idempotence: normalizing an already-normalized angle returns the exact same value.
+		im.set_rotation(rot)
+		self.assertEqual(im.get_rotation(), rot)
+
+		# Periodicity: shifting by +360 degrees (when representable without losing exactness)
+		# yields the same normalized angle (modulo +-180 sign convention).
+		if abs(raw) <= 1e4 and abs(rot) < 179.5:
+			shifted = struct.unpack("f", struct.pack("f", raw + 360.0))[0]
+			if Fraction(shifted) - f_raw == 360:
+				im2 = OsmGpsMap.MapImage()
+				im2.set_rotation(shifted)
+				self.assertAlmostEqual(im2.get_rotation(), rot, delta=1e-4)
+
+	@settings(_PROP_SETTINGS, max_examples=45)
+	@given(
+		st.floats(-75.0, 75.0, allow_nan=False, allow_infinity=False),
+		_LONS,
+		st.floats(-75.0, 75.0, allow_nan=False, allow_infinity=False),
+		_LONS,
+		st.one_of(st.sampled_from([0, 1, 2, 18, 19]), st.integers(0, 22)),
+		st.integers(-5000, 5000),
+		st.integers(0, 319),
+		st.integers(0, 219),
+		st.integers(0, 10),
+	)
 	def test_prop_projection_bbox_wrap_and_zoom(self, lat1, lon1, lat2, lon2, zoom, dx, sx, sy, zoff):
-		osm = self._shared_map("_proj_map", size=(320, 220), max_zoom=19)
+		# min_zoom=0 so zoom=0 has world_px=256 <= width=320, exercising full-world wrap branches.
+		osm = self._shared_map("_proj_map", size=(320, 220), min_zoom=0, max_zoom=19)
 		min_z, max_z, alloc = osm.props.min_zoom, osm.props.max_zoom, osm.get_allocation()
-		for args in ((lat1, lat2, lon1, lon2), (lat1, lat1, lon1, lon1)):
-			osm.zoom_fit_bbox(*args)
-			self.assertTrue(math.isfinite(osm.props.latitude) and math.isfinite(osm.props.longitude))
-			self.assertTrue(min_z <= osm.props.zoom <= max_z)
+		self.assertEqual((alloc.width, alloc.height), (320, 220))
+
+		# Degenerate point bbox must clamp to max_zoom and center on (lat1, lon1).
+		osm.zoom_fit_bbox(lat1, lat1, lon1, lon1)
+		self.assertEqual(osm.props.zoom, max_z)
+		self.assertAlmostEqual(osm.props.latitude, lat1, delta=0.05)
+
+		# Non-degenerate Mercator-safe bbox must center on midpoint and fit tightly.
+		b_lon1 = max(-170.0, min(170.0, lon1))
+		b_lon2 = max(-170.0, min(170.0, lon2))
+		osm.zoom_fit_bbox(lat1, lat2, b_lon1, b_lon2)
+		fit_z = osm.props.zoom
+		self.assertTrue(math.isfinite(osm.props.latitude) and math.isfinite(osm.props.longitude))
+		self.assertTrue(min_z <= fit_z <= max_z)
+		if abs(lat2 - lat1) >= 0.1 or abs(b_lon2 - b_lon1) >= 0.1:
+			fit_world = float(256 << fit_z)
+			lon_tol = max(0.5, 360.0 / fit_world * 3.0)
+			lat_tol = max(0.5, 180.0 / fit_world * 4.0)
+			self.assertAlmostEqual(osm.props.latitude, (lat1 + lat2) / 2.0, delta=lat_tol)
+			self.assertAlmostEqual(osm.props.longitude, (b_lon1 + b_lon2) / 2.0, delta=lon_tol)
+			if fit_z > min_z:
+				p1x, p1y = osm.convert_geographic_to_screen(OsmGpsMap.MapPoint.new_degrees(lat1, b_lon1))
+				p2x, p2y = osm.convert_geographic_to_screen(OsmGpsMap.MapPoint.new_degrees(lat2, b_lon2))
+				# Longitude is linear in Web Mercator, so both X corners must lie onscreen;
+				# latitude centers on arithmetic (lat1+lat2)/2, so check Mercator Y span.
+				self.assertTrue(-4 <= p1x <= alloc.width + 4 and -4 <= p2x <= alloc.width + 4, (p1x, p2x))
+				self.assertLessEqual(abs(p2y - p1y), alloc.height + 4)
+			if fit_z < max_z:
+				wx1, wy1 = _mercator_world_xy(lat1, b_lon1, fit_z + 1)
+				wx2, wy2 = _mercator_world_xy(lat2, b_lon2, fit_z + 1)
+				self.assertTrue(abs(wx2 - wx1) >= alloc.width - 2 or abs(wy2 - wy1) >= alloc.height - 2)
+
 		z = max(min_z, min(max_z, zoom))
 		osm.set_center_and_zoom(lat1, lon1, z)
 		pos = (osm.props.map_x, osm.props.map_y)
 		osm.map_redraw()
 		self.assertEqual((osm.props.map_x, osm.props.map_y), pos)
+
+		# Independent Web Mercator scale oracle: cos(lat) * 2*pi*R_eq / (256 * 2^z).
+		exp_scale = math.cos(math.radians(osm.props.latitude)) * 2.0 * math.pi * 6378137.0 / float(256 << z)
+		self.assertAlmostEqual(osm.get_scale(), exp_scale, delta=max(1e-3, abs(exp_scale) * 0.01))
+
 		osm.scroll(dx, 0)
 		p1, p2 = osm.get_bbox()
 		blat1, blon1 = p1.get_degrees()
@@ -721,32 +865,86 @@ class TestInvariants(unittest.TestCase):
 		if alloc.width >= world_px:
 			self.assertAlmostEqual(blon1, -180.0, delta=1e-3)
 			self.assertAlmostEqual(blon2, 180.0, delta=1e-3)
+		else:
+			# Non-full-world bbox longitude span must match viewport width in degrees.
+			exp_dlon = (alloc.width / float(world_px)) * 360.0
+			self.assertAlmostEqual(blon2 - blon1, exp_dlon, delta=max(0.05, 360.0 / world_px * 3.0))
+
 		pt = osm.convert_screen_to_geographic(sx, sy)
 		glat, glon = pt.get_degrees()
 		self.assertTrue(math.isfinite(glat) and -90.0 <= glat <= 90.0)
 		self.assertTrue(math.isfinite(glon) and -180.001 <= glon <= 180.001)
+		# Independent Web Mercator inverse oracle (catches symmetric bugs that round-trip misses).
+		wx = osm.props.map_x + sx
+		wy = osm.props.map_y + sy
+		if 0 < wy < world_px:
+			o_lat, o_lon = _mercator_inv_lat_lon(wx, wy, z)
+			d_lon = abs(((glon - o_lon + 180.0) % 360.0) - 180.0)
+			self.assertLessEqual(d_lon, max(0.05, 360.0 / world_px * 2.0))
+			self.assertLessEqual(abs(glat - o_lat), max(0.05, 180.0 / world_px * 4.0))
+
 		rx, ry = osm.convert_geographic_to_screen(pt)
 		dx_rt = abs(rx - sx)
 		if world_px <= alloc.width:
 			dx_rt = min(dx_rt, abs(dx_rt - world_px))
 		self.assertLessEqual(dx_rt, 10)
-		if 0 < osm.props.map_y + sy < world_px:
+		if 0 < wy < world_px:
 			y_tol = 10 + int(math.ceil(world_px * 4e-8 / max(0.02, math.cos(math.radians(glat)))))
 			self.assertLessEqual(abs(ry - sy), y_tol)
 		osm.set_zoom_offset(zoff)
 		osm.map_redraw()
 		osm.set_zoom_offset(0)
 
-	@settings(_PROP_SETTINGS, max_examples=30)
-	@given(st.one_of(st.none(), st.just(""), _TEXT_NO_NUL, st.integers(1, 65535).map(lambda p: f"http://127.0.0.1:{p}")), st.one_of(st.none(), _TEXT_NO_NUL))
-	def test_prop_proxy_uri_and_user_agent(self, proxy_uri, user_agent):
-		osm = OsmGpsMap.Map(map_source=OsmGpsMap.MapSource_t.NULL, proxy_uri=proxy_uri, tile_cache="none://", auto_download=False)
-		try:
+	@settings(_PROP_SETTINGS, max_examples=40)
+	@given(
+		st.one_of(
+			st.tuples(_VALID_PROXY_URIS, st.just("valid")),
+			st.tuples(st.sampled_from([None, ""]), st.just("empty")),
+			st.tuples(_INVALID_PROXY_URIS, st.just("invalid")),
+			st.tuples(_TEXT_NO_NUL, st.just("fuzz")),
+		),
+		st.one_of(st.none(), _TEXT_NO_NUL),
+	)
+	def test_prop_proxy_uri_and_user_agent(self, proxy_case, user_agent):
+		proxy_uri, kind = proxy_case
+		# Capture stderr (fd 2) because osm_gps_map_init() installs my_log_handler
+		# which writes directly to g_log_default_handler during construct-only proxy-uri.
+		sys.stderr.flush()
+		with tempfile.TemporaryFile() as cap:
+			saved_fd = os.dup(2)
 			try:
-				valid = bool(proxy_uri and GLib.Uri.is_valid(proxy_uri, GLib.UriFlags.NONE))
-			except GLib.Error:
-				valid = False
-			self.assertEqual(osm.props.proxy_uri, proxy_uri if valid else None)
+				os.dup2(cap.fileno(), 2)
+				osm = OsmGpsMap.Map(
+					map_source=OsmGpsMap.MapSource_t.NULL,
+					proxy_uri=proxy_uri,
+					tile_cache="none://",
+					auto_download=False,
+				)
+			finally:
+				try:
+					os.dup2(saved_fd, 2)
+				finally:
+					os.close(saved_fd)
+			cap.seek(0)
+			stderr_text = cap.read().decode("utf-8", errors="replace")
+		try:
+			warn_lines = [line.rstrip() for line in stderr_text.splitlines() if "Invalid proxy-uri" in line]
+			if kind == "valid":
+				self.assertEqual(osm.props.proxy_uri, proxy_uri)
+				self.assertEqual(warn_lines, [])
+			elif kind == "empty":
+				self.assertIsNone(osm.props.proxy_uri)
+				self.assertEqual(warn_lines, [])
+			elif kind == "invalid":
+				self.assertIsNone(osm.props.proxy_uri)
+				self.assertTrue(warn_lines, stderr_text)
+				for line in warn_lines:
+					self.assertTrue(line.endswith("Invalid proxy-uri"), line)
+					self.assertNotIn("TOPSECRET99", line)
+			else:
+				self.assertIn(osm.props.proxy_uri, (None, proxy_uri))
+				for line in warn_lines:
+					self.assertTrue(line.endswith("Invalid proxy-uri"), line)
 			osm.props.user_agent = user_agent
 			self.assertEqual(osm.props.user_agent, user_agent)
 			osm.props.user_agent = None
@@ -754,9 +952,31 @@ class TestInvariants(unittest.TestCase):
 		finally:
 			osm.destroy()
 
-	@settings(_PROP_SETTINGS, max_examples=25)
-	@given(_F32_ANY, _F32_ANY, _F32_ANY, _F32_ANY, st.integers(-5, 30), st.integers(-5, 30))
-	def test_prop_download_maps_guards(self, lat1, lon1, lat2, lon2, z1, z2):
+	@settings(_PROP_SETTINGS, max_examples=35)
+	@given(
+		st.one_of(
+			st.tuples(
+				st.just("valid"),
+				st.floats(-80.0, 80.0, allow_nan=False, allow_infinity=False, width=32),
+				st.floats(-179.0, 179.0, allow_nan=False, allow_infinity=False, width=32),
+				st.floats(-80.0, 80.0, allow_nan=False, allow_infinity=False, width=32),
+				st.floats(-179.0, 179.0, allow_nan=False, allow_infinity=False, width=32),
+				st.integers(1, 4),
+				st.integers(1, 4),
+			),
+			st.tuples(
+				st.just("nonfinite"),
+				st.one_of(_F32_NONFINITE, st.floats(-80.0, 80.0, allow_nan=False, allow_infinity=False, width=32)),
+				st.one_of(_F32_NONFINITE, st.floats(-179.0, 179.0, allow_nan=False, allow_infinity=False, width=32)),
+				_F32_NONFINITE,
+				st.floats(-179.0, 179.0, allow_nan=False, allow_infinity=False, width=32),
+				st.integers(-5, 30),
+				st.integers(-5, 30),
+			),
+		)
+	)
+	def test_prop_download_maps_guards(self, case):
+		kind, lat1, lon1, lat2, lon2, z1, z2 = case
 		null_osm = self._shared_map("_dl_null_map")
 		null_osm.download_maps(OsmGpsMap.MapPoint.new_degrees(lat1, lon1), OsmGpsMap.MapPoint.new_degrees(lat2, lon2), z1, z2)
 		self.assertEqual(null_osm.props.tiles_queued, 0)
@@ -787,11 +1007,32 @@ class TestInvariants(unittest.TestCase):
 			self._cleanup_objs = getattr(self, "_cleanup_objs", []) + [osm]
 			self._dl_map = osm
 
-		osm.download_maps(OsmGpsMap.MapPoint.new_degrees(lat1, lon1), OsmGpsMap.MapPoint.new_degrees(lat2, lon2), z1, z2)
-		if not all(math.isfinite(v) for v in (lat1, lon1, lat2, lon2)):
+		pt1 = OsmGpsMap.MapPoint.new_degrees(lat1, lon1)
+		pt2 = OsmGpsMap.MapPoint.new_degrees(lat2, lon2)
+		osm.download_maps(pt1, pt2, z1, z2)
+		if kind == "nonfinite":
 			self.assertEqual(osm.props.tiles_queued, 0)
 		else:
-			max_tiles = sum(1 << (2 * z) for z in range(osm.props.min_zoom, osm.props.max_zoom + 1))
+			# Independent lower bound from stored float32 radians: every zoom in
+			# [min(z1,z2), max(z1,z2)] must queue at least the interior tile span.
+			rlat1, rlon1 = pt1.get_radians()
+			rlat2, rlon2 = pt2.get_radians()
+			zs, ze = sorted((z1, z2))
+			min_tiles = 0
+			for z in range(zs, ze + 1):
+				n = 1 << z
+				wx1, wy1 = _mercator_world_xy_rad(rlat1, rlon1, z)
+				wx2, wy2 = _mercator_world_xy_rad(rlat2, rlon2, z)
+				# Shrink inward by 1e-6 px so sub-ulp tile-seam discrepancies never over-count.
+				lo_x, hi_x = sorted((wx1, wx2))
+				lo_y, hi_y = sorted((wy1, wy2))
+				tx1 = max(0, min(n - 1, int((lo_x + 1e-6) // 256)))
+				tx2 = max(tx1, min(n - 1, int((hi_x - 1e-6) // 256)))
+				ty1 = max(0, min(n - 1, int((lo_y + 1e-6) // 256)))
+				ty2 = max(ty1, min(n - 1, int((hi_y - 1e-6) // 256)))
+				min_tiles += (tx2 - tx1 + 1) * (ty2 - ty1 + 1)
+			max_tiles = sum(1 << (2 * z) for z in range(zs, ze + 1))
+			self.assertGreaterEqual(osm.props.tiles_queued, min_tiles)
 			self.assertLessEqual(osm.props.tiles_queued, max_tiles)
 			osm.download_cancel_all()
 			self.assertTrue(_spin_until(lambda: osm.props.tiles_queued == 0, timeout_us=5000000))
@@ -799,7 +1040,7 @@ class TestInvariants(unittest.TestCase):
 
 	@unittest.skipUnless(_HAS_HYPOTHESIS, "hypothesis not installed")
 	def test_state_track_ring_buffer(self):
-		run_state_machine_as_test(_TrackStateMachine, settings=settings(_PROP_SETTINGS, max_examples=15, stateful_step_count=25))
+		run_state_machine_as_test(_TrackStateMachine, settings=settings(_PROP_SETTINGS, max_examples=15, stateful_step_count=35))
 
 	@unittest.skipUnless(_HAS_HYPOTHESIS, "hypothesis not installed")
 	def test_state_overlay_and_gps(self):
@@ -816,7 +1057,7 @@ class _TrackStateMachine(RuleBasedStateMachine):
 		for i, sig in enumerate(("point-added", "point-inserted", "point-removed")):
 			self.track.connect(sig, lambda *_a, idx=i: self.counts.__setitem__(idx, self.counts[idx] + 1))
 
-	@rule(lat=_LATS, lon=_LONS, pos=st.one_of(st.none(), st.integers(-3, 30)))
+	@rule(lat=_LATS, lon=_LONS, pos=st.one_of(st.none(), st.sampled_from([-1, 0, 1]), st.integers(-2, 35)))
 	def put_point(self, lat, lon, pos):
 		pt, before = OsmGpsMap.MapPoint.new_degrees(lat, lon), self.layer.render_calls
 		orig = pt.get_radians()
@@ -834,16 +1075,39 @@ class _TrackStateMachine(RuleBasedStateMachine):
 		_flush()
 		assert pt.get_radians() == orig and self.layer.render_calls > before
 
-	@rule(pos=st.integers(-3, 30))
-	def remove_point(self, pos):
+	@rule(coords=st.lists(st.tuples(_LATS, _LONS), min_size=4, max_size=8))
+	def append_batch(self, coords):
+		# Ensures tracks routinely grow past initial ring capacity (16) and exercise wrap+resize.
+		before = self.layer.render_calls
+		for lat, lon in coords:
+			pt = OsmGpsMap.MapPoint.new_degrees(lat, lon)
+			self.track.add_point(pt)
+			self.model.append(pt.get_radians())
+			self.exp[0] += 1
+		_flush()
+		assert self.layer.render_calls > before
+
+	@precondition(lambda self: bool(self.model))
+	@rule(mode=st.sampled_from(["head", "tail", "mid"]), idx=_IDX)
+	def remove_valid_point(self, mode, idx):
+		n = len(self.model)
+		pos = 0 if mode == "head" else (n - 1 if mode == "tail" else idx % n)
 		before = self.layer.render_calls
 		self.track.remove_point(pos)
 		_flush()
-		if 0 <= pos < len(self.model):
-			assert self.layer.render_calls > before
-			self.model.pop(pos)
-			self.hl = None if self.hl == pos else (self.hl - 1 if self.hl is not None and pos < self.hl else self.hl)
-			self.exp[2] += 1
+		assert self.layer.render_calls > before
+		self.model.pop(pos)
+		self.hl = None if self.hl == pos else (self.hl - 1 if self.hl is not None and pos < self.hl else self.hl)
+		self.exp[2] += 1
+
+	@rule(neg=st.booleans(), delta=st.integers(0, 5))
+	def remove_oob_point(self, neg, delta):
+		pos = -(delta + 1) if neg else len(self.model) + delta
+		_flush()
+		before = self.layer.render_calls
+		self.track.remove_point(pos)
+		_flush()
+		assert self.layer.render_calls == before
 
 	@rule(idx=st.one_of(st.none(), _IDX))
 	def set_highlight(self, idx):
@@ -860,6 +1124,7 @@ class _TrackStateMachine(RuleBasedStateMachine):
 	def check_model(self):
 		pts = self.track.get_points()
 		assert self.track.n_points() == len(self.model) == len(pts) and self.counts == self.exp
+		assert self.track.get_point(-1) is None and self.track.get_point(len(self.model)) is None
 		for i, exp in enumerate(self.model):
 			assert self.track.get_point(i).get_radians() == exp and pts[i].get_radians() == exp
 		hl = self.track.get_highlight_point()
@@ -897,15 +1162,21 @@ class _OverlayStateMachine(RuleBasedStateMachine):
 
 	@rule(lat=_LATS, lon=_LONS, heading=st.floats(0.0, 360.0, allow_nan=False, allow_infinity=False, width=32))
 	def gps_add(self, lat, lon, heading):
-		self.osm.gps_add(lat, lon, heading)
 		t = self.osm.gps_get_track()
-		assert t.get_point(t.n_points() - 1).get_user_data() in (None, 0)
+		before_n = t.n_points()
+		self.osm.gps_add(lat, lon, heading)
+		assert t.n_points() == before_n + 1
+		pt = t.get_point(t.n_points() - 1)
+		assert pt.get_user_data() in (None, 0)
+		glat, glon = pt.get_degrees()
+		assert abs(glat - lat) < 1e-3 and abs(glon - lon) < 1e-3
 
 	@rule()
 	def gps_clear(self):
 		w = self.osm.props.gps_track_width
 		self.w_ev.clear()
 		self.osm.gps_clear()
+		assert self.osm.gps_get_track().n_points() == 0
 		assert self.osm.props.gps_track_width == w and self.w_ev == []
 
 	@rule(w=_WIDTHS, on_map=st.booleans(), freeze_clear=st.booleans())
@@ -930,8 +1201,11 @@ class _OverlayStateMachine(RuleBasedStateMachine):
 	@rule(idx=_IDX, z=st.integers(-100, 100))
 	def mutate_zorder(self, idx, z):
 		im = self.images[idx % len(self.images)]
+		_flush()
+		before = self.layer.render_calls
 		im.props.z_order = z
-		assert im.props.z_order == z
+		_flush()
+		assert im.props.z_order == z and self.layer.render_calls > before
 
 	@rule(kind=st.sampled_from(["track", "poly"]), dup=st.booleans(), idx=_IDX)
 	def add_or_dup(self, kind, dup, idx):

@@ -405,6 +405,7 @@ class TestClickableTracks(unittest.TestCase):
 		self._button(osm, Gdk.EventType.BUTTON_PRESS, x0, y0)
 		self._motion(osm, x0 + 5, y0)
 		lon_before_unmap = track.get_point(0).get_degrees()[1]
+		self.assertNotAlmostEqual(lon_before_unmap, -5.0, delta=0.05)
 		win.hide()
 		self._flush()
 		win.show_all()
